@@ -129,16 +129,14 @@ def test_the_stt_pick_reports_the_keys_it_owns_and_what_it_wrote(client, homes):
 def test_stt_rows_tell_an_unentitled_nous_plan_from_signed_out_and_offer_xai_its_key(client, homes, monkeypatch):
     """Signing in cannot fix a plan without the feature, so the managed row says which; the xAI row
     carries XAI_API_KEY, the credential the runtime accepts beside its OAuth sign-in."""
-    from types import SimpleNamespace
-
+    from hermes_cli.nous_account import NousPortalAccountInfo
     import hermes_cli.nous_subscription as subscription
 
     monkeypatch.delenv("XAI_API_KEY", raising=False)
 
     def rows_for(source: str) -> dict:
-        account = SimpleNamespace(logged_in=True, source=source, tool_gateway_entitled_for=lambda _category: False)
-        features = SimpleNamespace(nous_auth_present=True, account_info=account)
-        monkeypatch.setattr(subscription, "get_nous_subscription_features", lambda *a, **k: features)
+        account = NousPortalAccountInfo(logged_in=True, source=source, fresh=True, paid_service_access=False)
+        monkeypatch.setattr(subscription, "get_nous_portal_account_info", lambda **_: account)
         return {row["name"]: row for row in client.get("/api/tools/toolsets/stt/config").json()["providers"]}
 
     rows = rows_for("account")
@@ -183,3 +181,100 @@ def test_plugin_stt_readiness_runs_in_the_target_profiles_secret_scope(client, h
     finally:
         transcription_registry._reset_for_tests()
 
+
+
+def test_stt_reads_one_fresh_account_per_panel_and_keeps_profiles_separate(client, homes, monkeypatch):
+    from hermes_cli import nous_subscription
+    from hermes_cli.nous_account import NousPortalAccountInfo
+    from hermes_constants import get_hermes_home
+
+    root, work = homes
+    from speech.transcription import transcriber
+
+    monkeypatch.setattr(transcriber, "_detect_local_backend", lambda: "local")
+    monkeypatch.setattr(transcriber, "_nous_stt_ready", lambda: False)
+    calls = []
+    (work / "config.yaml").write_text("stt: {provider: nous}\n", encoding="utf-8")
+    monkeypatch.setattr(nous_subscription, "is_managed_tool_gateway_ready", lambda _vendor: True)
+
+    def account(*, force_fresh=False):
+        home = get_hermes_home()
+        calls.append((home, force_fresh))
+        if home == root:
+            raise TimeoutError("offline fixture")
+        return NousPortalAccountInfo(logged_in=True, source="account", fresh=True, paid_service_access=True)
+
+    monkeypatch.setattr(nous_subscription, "get_nous_portal_account_info", account)
+    for profile, expected in (("work", "nous"), ("default", "local"), ("work", "nous")):
+        resp = client.get("/api/tools/toolsets/stt/config", params={"profile": profile})
+        assert resp.status_code == 200, resp.text
+        active = [("nous" if p["managed_nous_feature"] == "stt" else p["stt_provider"])
+                  for p in resp.json()["providers"] if p["is_active"]]
+        assert active == [expected]
+        managed = next(p for p in resp.json()["providers"] if p["managed_nous_feature"] == "stt")
+        assert managed["status"] == ("ready" if profile == "work" else "needs_auth")
+    assert calls == [(work, True), (root, True), (work, True)]
+
+
+def test_slow_stt_account_lookup_does_not_block_concurrent_config_write(client, homes, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from hermes_cli import nous_subscription
+
+    root, work = homes
+    (work / "config.yaml").write_text("stt: {provider: local}\n", encoding="utf-8")
+    listening = Event()
+    release = Event()
+    calls = []
+
+    def account(*, force_fresh=False):
+        calls.append(force_fresh)
+        listening.set()
+        assert release.wait(15)
+        raise TimeoutError("offline fixture")
+
+    monkeypatch.setattr(nous_subscription, "get_nous_portal_account_info", account)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(client.get, "/api/tools/toolsets/stt/config?profile=work")
+        try:
+            assert listening.wait(10)
+            update = pool.submit(client.put, "/api/config?profile=work",
+                                 json={"config": {"stt": {"provider": "groq"}}})
+            result = update.result(timeout=10)
+            assert result.status_code == 200, result.text
+            assert not slow.done()
+        finally:
+            release.set()
+        panel = slow.result(timeout=10)
+    assert panel.status_code == 200, panel.text
+    active = [p["stt_provider"] for p in panel.json()["providers"] if p["is_active"]]
+    assert active == ["groq"]
+    assert calls == [True]
+    assert "groq" not in _config(root)
+
+
+@pytest.mark.parametrize("runtime", ["local", "nous", "none", "disabled"])
+def test_automatic_stt_active_row_matches_runtime_not_fresh_advisory(client, homes, monkeypatch, runtime):
+    from hermes_cli import nous_subscription
+    from hermes_cli.nous_account import NousPortalAccountInfo
+    from speech.transcription import transcriber
+
+    _root, work = homes
+    disabled = runtime == "disabled"
+    (work / "config.yaml").write_text(f"stt: {{enabled: {str(not disabled).lower()}}}\n", encoding="utf-8")
+    monkeypatch.setattr(transcriber, "_HAS_OPENAI", True)
+    monkeypatch.setattr(transcriber, "_nous_stt_ready", lambda: runtime == "nous")
+    monkeypatch.setattr(transcriber, "_detect_local_backend", lambda: "local" if runtime == "local" else None)
+    monkeypatch.setattr(transcriber, "_local_stt_installable", lambda: False)
+    # A fresh paid response can differ from the runtime's passive credentials or local SDK.
+    monkeypatch.setattr(nous_subscription, "is_managed_tool_gateway_ready", lambda _vendor: True)
+    monkeypatch.setattr(nous_subscription, "get_nous_portal_account_info", lambda **_: NousPortalAccountInfo(
+        logged_in=True, source="account", fresh=True, paid_service_access=True))
+    resp = client.get("/api/tools/toolsets/stt/config?profile=work")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["stt_auto_provider"] == runtime
+    expected = {"local": "Local Whisper", "nous": "Nous Subscription"}.get(runtime)
+    assert body["active_provider"] == expected
+    assert [row["name"] for row in body["providers"] if row["is_active"]] == ([expected] if expected else [])

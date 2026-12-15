@@ -6,9 +6,11 @@ monkeypatching on web_server stays authoritative.
 """
 
 import asyncio
+import contextvars
 import copy
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -346,6 +348,10 @@ async def toggle_toolset(name: str, body: ToolsetToggle, profile: Optional[str] 
         "post_setup_started": post_setup_started}
 
 
+# Keep Portal waits and queued STT reads off the shared route workers.
+_stt_config_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-config")
+
+
 @router.get("/api/tools/toolsets/{name}/config")
 async def get_toolset_config(name: str, profile: Optional[str] = None):
     """Provider matrix + key status for a toolset's config panel (the CLI picker
@@ -354,20 +360,36 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
         TOOL_CATEGORIES, _is_provider_active, _visible_providers, provider_readiness_status,
         web_provider_capabilities)
     from hermes_cli.config import get_env_value
-    from hermes_cli.nous_subscription import get_nous_subscription_features
+    from hermes_cli.nous_subscription import (
+        get_nous_subscription_features, read_subscription_account, subscription_features_for_account)
     from hermes_cli.tools_config_providers import provider_selection_keys
 
-    def _read():
-        with _profile_scope(profile):
+    def _read(scope, *, stt_account=None):
+        with scope:
             _require_known_toolset(name)
             config = load_config()
             cat = TOOL_CATEGORIES.get(name)
             providers = []
-            visible = _visible_providers(cat, config, force_fresh=True) if cat else []
+            features = None
+            if cat:
+                if name == "stt":
+                    features = subscription_features_for_account(config, stt_account)
+                    visible = _visible_providers(cat, config, features=features)
+                else:
+                    visible = _visible_providers(cat, config, force_fresh=True)
+            else:
+                visible = []
+            auto_provider = None
+            if name == "stt":
+                # Match the passive runtime choice when no provider is explicitly selected.
+                # health: allow PLC0415 -- the transcriber pulls the audio stack; only the STT panel asks
+                from speech.transcription.transcriber import auto_stt_provider
+                auto_provider = auto_stt_provider(config.get("stt") or {})
             active_provider = None
             if cat:
                 # Entitlement state fetched once for the whole matrix.
-                features = get_nous_subscription_features(config, force_fresh=True)
+                if features is None:
+                    features = get_nous_subscription_features(config, force_fresh=True)
                 for prov in visible:
                     def _env_rows(entries):
                         return [
@@ -379,7 +401,15 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                     env_vars = _env_rows(prov.get("env_vars", []))
                     # Same active-provider determination as the CLI picker, so the
                     # GUI highlights the provider actually written to config.
-                    is_active = _is_provider_active(prov, config, force_fresh=True)
+                    if auto_provider is not None:
+                        # Only the managed row represents the runtime's "nous" route.
+                        # "none"/"disabled" select no row, rather than claiming an active engine.
+                        row_provider = "nous" if prov.get("managed_nous_feature") == "stt" else prov.get("stt_provider")
+                        is_active = auto_provider not in {"none", "disabled"} and row_provider == auto_provider
+                    else:
+                        is_active = (
+                            _is_provider_active(prov, config, features=features) if name == "stt" else
+                            _is_provider_active(prov, config, force_fresh=True))
                     if is_active and active_provider is None:
                         active_provider = prov["name"]
                     row = {
@@ -423,11 +453,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                 "name": name, "has_category": cat is not None, "providers": providers,
                 "active_provider": active_provider}
             if name == "stt":
-                # The provider an unset stt.provider actually runs (the transcriber's resolver, in
-                # this profile's scope), so the picker names it instead of assuming Local Whisper.
-                # health: allow PLC0415 -- the transcriber pulls the audio stack; only the STT panel asks
-                from speech.transcription.transcriber import auto_stt_provider
-                payload["stt_auto_provider"] = auto_stt_provider(config.get("stt") or {})
+                payload["stt_auto_provider"] = auto_provider
             if cat is not None:
                 # The keys a pick writes through PUT .../provider: the page never saves them through
                 # the plain config save, so a queued or rolled-back draft cannot write a pick back.
@@ -454,7 +480,20 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                 payload["extract_via_nous"] = bool(extract_managed)
         return payload
 
-    return await asyncio.to_thread(_read)
+    if name == "stt":
+        from hermes_cli.web_server_profiles import _SKILLS_PROFILE_LOCK, _config_profile_scope
+
+        def _read_stt():
+            with _config_profile_scope(profile):
+                account = read_subscription_account(force_fresh=True)
+                # Re-read local selection, plugin and env state after the remote wait.
+                # A None account is a completed failure, not a cue to fetch again.
+                return _read(_SKILLS_PROFILE_LOCK, stt_account=account)
+
+        request_context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(_stt_config_executor, request_context.run, _read_stt)
+
+    return await asyncio.to_thread(lambda: _read(_profile_scope(profile)))
 
 
 @router.get("/api/tools/toolsets/{name}/models")

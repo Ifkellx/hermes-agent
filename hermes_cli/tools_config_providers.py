@@ -440,12 +440,17 @@ def _has_marker(provider: dict, marker: str) -> bool:
     return marker in provider if marker == "browser_provider" else bool(provider.get(marker))
 
 
-def _managed_provider_active(provider: dict, config: dict, managed_feature: str, force_fresh: bool) -> bool:
+def _managed_provider_active(
+    provider: dict, config: dict, managed_feature: str, force_fresh: bool,
+    *, features: Optional[NousSubscriptionFeatures] = None,
+) -> bool:
     """Active check for a Nous-managed row: the feature must be managed AND the category's selected
     provider must be the row's vendor or ``nous``."""
     from hermes_cli.tools_config import get_nous_subscription_features
 
-    feature = get_nous_subscription_features(config, force_fresh=force_fresh).features.get(managed_feature)
+    if features is None:
+        features = get_nous_subscription_features(config, force_fresh=force_fresh)
+    feature = features.features.get(managed_feature)
     if feature is None:
         return False
     if managed_feature in ("image_gen", "video_gen"):
@@ -493,12 +498,14 @@ def _imagegen_backend_active(provider: dict, config: dict) -> bool:
         and not is_truthy_value(image_cfg.get("use_gateway"), default=False))
 
 
-def _unset_stt_row(config: dict) -> str:
+def _unset_stt_row(config: dict, *, features: Optional[NousSubscriptionFeatures] = None) -> str:
     """The row an unset ``stt.provider`` runs: the managed (Nous) row when the signed-in account
     serves it, else Local Whisper (an API key alone never selects a paid row)."""
     from hermes_cli.tools_config import get_nous_subscription_features
 
-    return "nous" if get_nous_subscription_features(config).features["stt"].managed_by_nous else "local"
+    if features is None:
+        features = get_nous_subscription_features(config)
+    return "nous" if features.features["stt"].managed_by_nous else "local"
 
 
 # Non-managed active checks, evaluated in order; the first marker the row carries decides (see ``_has_marker``).
@@ -512,7 +519,10 @@ _ACTIVE_CHECKS: tuple[tuple[str, Callable[[dict, dict], bool]], ...] = (
     ("imagegen_backend", _imagegen_backend_active))
 
 
-def _is_provider_active(provider: dict, config: dict, *, force_fresh: bool = False) -> bool:
+def _is_provider_active(
+    provider: dict, config: dict, *, force_fresh: bool = False,
+    features: Optional[NousSubscriptionFeatures] = None,
+) -> bool:
     """Check if a provider entry matches the currently active config."""
     managed_feature = provider.get("managed_nous_feature")
     # Managed entries fall through to the managed branch, which also checks use_gateway — otherwise a
@@ -527,10 +537,13 @@ def _is_provider_active(provider: dict, config: dict, *, force_fresh: bool = Fal
             return section == "video_gen" or not is_truthy_value(gen_cfg.get("use_gateway"), default=False)
 
     if managed_feature:
-        return _managed_provider_active(provider, config, managed_feature, force_fresh)
+        return _managed_provider_active(provider, config, managed_feature, force_fresh, features=features)
 
     for marker, check in _ACTIVE_CHECKS:
         if _has_marker(provider, marker):
+            if marker == "stt_provider" and features is not None:
+                selected = cfg_get(config, "stt", "provider") or _unset_stt_row(config, features=features)
+                return selected == provider[marker]
             return check(provider, config)
     return False
 

@@ -414,8 +414,23 @@ def _modal_feature(terminal_cfg: dict[str, object], tool_enabled: bool, managed:
 def get_nous_subscription_features(config: Optional[dict[str, object]] = None, *, force_fresh: bool = False) -> NousSubscriptionFeatures:
     if config is None:
         config = load_config() or {}
+    return subscription_features_for_account(
+        config, read_subscription_account(force_fresh=force_fresh))
+
+
+def read_subscription_account(*, force_fresh: bool = False) -> Optional[NousPortalAccountInfo]:
+    """Read the account in the calling profile, failing closed as usual.
+
+    A fresh read may contact the Portal; don't hold a profile mutation lock.
+    """
+    return _account_info_or_none(**({"force_fresh": True} if force_fresh else {}))
+
+
+def subscription_features_for_account(
+    config: dict[str, object], account_info: Optional[NousPortalAccountInfo],
+) -> NousSubscriptionFeatures:
+    """Derive the current selection and readiness from this request's account result."""
     provider_is_nous = _provider_is_nous(config)
-    account_info = _account_info_or_none(**({"force_fresh": True} if force_fresh else {}))
     # Coarse "entitled to any managed tool" gate: paid access OR a live free tool pool. Per-backend
     # availability is then narrowed by coverage (the pool funds image but not video, etc.).
     nous_auth_present = bool(account_info and account_info.logged_in)
