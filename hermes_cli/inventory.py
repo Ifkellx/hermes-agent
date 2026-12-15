@@ -556,11 +556,18 @@ def _apply_capabilities(rows: list[dict], *, metadata_config: dict | None = None
     is deliberately NOT forwarded — it under-reports levels that work. ``reasoning_efforts`` is the
     model's explicit declaration (config ``reasoning_efforts`` or the managed catalog), present only then."""
     from agent.codex_service_tiers import daybreak_offered, extended_context_window, ultrafast_offered
-    from agent.reasoning_effort import explicit_route_efforts
+    from agent.reasoning_effort import explicit_route_efforts, picker_effort_lookup
     from hermes_cli.models import model_supports_ultrafast, resolve_fast_mode_overrides
+
+    try:
+        effort_lookup = picker_effort_lookup(metadata_config) if metadata_config is not None else None
+    except Exception:
+        effort_lookup = None  # preserve the ordinary fail-soft lookup
 
     def _explicit_efforts(slug: str, model: str, base_url: str | None) -> tuple[str, ...]:
         try:
+            if effort_lookup is not None:
+                return effort_lookup(slug, model, base_url)
             return explicit_route_efforts(slug, model, base_url, metadata_config)
         except Exception:  # the picker must never break on a catalog read
             logging.getLogger(__name__).debug("explicit efforts lookup failed for %s", model, exc_info=True)

@@ -844,3 +844,52 @@ def test_apply_limits_skips_window_plan_rows():
         inventory._apply_limits(rows)
     assert "limit" not in rows[0]
     assert rows[1]["limit"]["scope"] == "account"
+
+
+def test_picker_effort_snapshot_preserves_route_and_key_precedence(monkeypatch):
+    from agent.reasoning_effort import explicit_route_efforts, picker_effort_lookup
+    from hermes_cli import config
+    from hermes_cli.local_runtime import capabilities
+
+    left = "https://left.example/v1"
+    right = "https://right.example/v1"
+    entries = [
+        {"name": "left", "base_url": left, "models": {
+            "Model": {"reasoning_efforts": ["low"]},
+            "model": {"reasoning_efforts": ["high"]}}},
+        {"name": "right", "base_url": right, "models": {
+            "model": {"reasoning_efforts": ["medium"]}}},
+    ]
+    calls = []
+    monkeypatch.setattr(config, "get_compatible_custom_providers",
+                        lambda cfg: calls.append(cfg) or entries.copy())
+    monkeypatch.setattr(capabilities, "managed_reasoning_efforts",
+                        lambda _provider, _url, model: ("minimal",) if model == "fallback" else None)
+    cases = [("left", "model", right), ("left", "Model", left + "/"),
+             ("left", " MODEL ", None), ("left", "model", None),
+             ("left", "missing", right), ("left", "fallback", None)]
+    cfg = {}
+    expected = [explicit_route_efforts(*query, config=cfg) for query in cases]
+    calls.clear()
+    lookup = picker_effort_lookup(cfg)
+    assert [lookup(*query) for query in cases] == expected == [
+        ("none", "medium"), ("none", "low"), ("none", "low"),
+        ("none", "high"), (), ("none", "minimal")]
+    assert calls == [cfg]
+    entries[0] = {"name": "left", "base_url": left, "models": {
+        "model": {"reasoning_efforts": ["xhigh"]}}}
+    assert picker_effort_lookup({})("left", "model", None) == ("none", "xhigh")
+
+
+def test_picker_effort_snapshot_survives_broken_route(monkeypatch):
+    from agent import reasoning_effort
+    from hermes_cli import config
+    from hermes_cli.local_runtime import capabilities
+
+    def fail(*args):
+        raise ValueError("broken route")
+
+    monkeypatch.setattr(config, "get_compatible_custom_providers", lambda _: [])
+    monkeypatch.setattr(reasoning_effort, "_effort_route_entries", fail)
+    monkeypatch.setattr(capabilities, "managed_reasoning_efforts", lambda *_: ("low",))
+    assert reasoning_effort.picker_effort_lookup({})("local", "test", "bad") == ("none", "low")

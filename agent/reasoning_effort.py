@@ -239,6 +239,23 @@ def _declared_model_efforts(entry: dict[str, Any], model: str) -> tuple[str, ...
     return _normalize_declared_efforts(model_cfg.get("reasoning_efforts"))
 
 
+def _effort_route_entries(
+    provider: Optional[str], base_url: Optional[str], entries: list[dict[str, Any]],
+    cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if base_url:
+        from hermes_cli.config_providers import _entries_for_route
+        entries = list(_entries_for_route(base_url, entries, cfg))
+    elif provider and provider.strip().lower() != "custom":
+        from hermes_cli.providers import custom_provider_aliases
+        wanted = custom_provider_aliases(provider, "")
+        entries = [
+            e for e in entries
+            if custom_provider_aliases(str(e.get("name") or ""), str(e.get("provider_key") or "")) & wanted
+        ]
+    return entries
+
+
 def declared_reasoning_efforts(
     provider: Optional[str] = None,
     model: Optional[str] = None,
@@ -252,7 +269,7 @@ def declared_reasoning_efforts(
     legacy ``custom_providers[].models.<model>`` are one normalized list. An explicit
     ``reasoning_efforts: [...]`` is the only source here; absent/unreadable config stays ``()``
     so every caller keeps its current behavior. ``config`` is a caller's already-loaded snapshot
-    (the picker payload reads config once for every model).
+    (the picker payload snapshots the config once).
     """
     model = str(model or "").strip()
     if not model:
@@ -262,27 +279,17 @@ def declared_reasoning_efforts(
 
         cfg = config if config is not None else load_config_readonly()
         entries = get_compatible_custom_providers(cfg)
-        if base_url:
-            from hermes_cli.config_providers import _entries_for_route
-
-            entries = list(_entries_for_route(base_url, entries, cfg))
-        elif provider and provider.strip().lower() != "custom":
-            from hermes_cli.providers import custom_provider_aliases
-
-            wanted = custom_provider_aliases(provider, "")
-            entries = [
-                e for e in entries
-                if custom_provider_aliases(str(e.get("name") or ""), str(e.get("provider_key") or "")) & wanted
-            ]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            levels = _declared_model_efforts(entry, model)
-            if levels:
-                return levels
+        entries = _effort_route_entries(provider, base_url, entries, cfg)
+        return _pick_declared_efforts(entries, model)
     except Exception:  # an unreadable config must never break a request or a menu
         logging.getLogger(__name__).debug("reasoning_efforts lookup failed for %s", model, exc_info=True)
         return ()
+
+
+def _pick_declared_efforts(entries: list[dict[str, Any]], model: str) -> tuple[str, ...]:
+    for entry in entries:
+        if isinstance(entry, dict) and (levels := _declared_model_efforts(entry, model)):
+            return levels
     return ()
 
 
@@ -299,6 +306,43 @@ def declared_route_efforts(
     return declared if not declared or "none" in declared else ("none", *declared)
 
 
+def picker_effort_lookup(config: dict[str, Any]):
+    """One request's normalized declarations; resolve each route once.
+
+    Preserve entry order, URL precedence, exact-key matching and the local
+    runtime fallback in exactly the same order as explicit_route_efforts.
+    """
+    from hermes_cli.config import get_compatible_custom_providers
+    entries = get_compatible_custom_providers(config)
+    routes = {}
+
+    def lookup(
+        provider: Optional[str], model: Optional[str], base_url: Optional[str],
+    ) -> tuple[str, ...]:
+        wanted = str(model or "").strip()
+        levels = ()
+        if wanted:
+            key = provider, base_url
+            try:
+                if key not in routes:
+                    routes[key] = _effort_route_entries(provider, base_url, entries, config)
+                levels = _pick_declared_efforts(routes[key], wanted)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "reasoning_efforts lookup failed for %s", wanted, exc_info=True)
+        if levels:
+            return levels if "none" in levels else ("none", *levels)
+        return _managed_efforts(provider, model, base_url)
+
+    return lookup
+
+
+def _managed_efforts(provider, model, base_url):
+    from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
+    local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
+    return ("none", *local) if local else ()
+
+
 def explicit_route_efforts(
     provider: Optional[str], model: Optional[str], base_url: Optional[str] = None,
     config: Optional[dict[str, Any]] = None,
@@ -310,10 +354,7 @@ def explicit_route_efforts(
     declared = declared_route_efforts(provider, model, base_url, config)
     if declared:
         return declared
-    from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
-    local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
-    # llama-server turns thinking off for ``none`` itself, so a chat template never sees that level.
-    return ("none", *local) if local else ()
+    return _managed_efforts(provider, model, base_url)
 
 
 def offered_effort_levels(
