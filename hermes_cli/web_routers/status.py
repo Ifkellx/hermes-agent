@@ -34,6 +34,7 @@ from hermes_cli.version_info import get_version_info
 from hermes_constants import get_process_hermes_home, profile_name_for_home
 from hermes_cli.web_models import UNSETTABLE_CONFIG_BLOCKS, CuratorPause, LearningNodeRef, LearningNodeEdit, DebugShareRequest
 from hermes_cli.web_routers._common import config_scoped_to_thread, destructive_profile, scoped_to_thread
+from hermes_cli.web_routers.status_config import configured_names, read_display_field, schema_versions
 from hermes_cli.web_routers.status_public import redact_status_for_unverified
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -48,7 +49,6 @@ _collect_profile_gateway_topology_cached = late("_collect_profile_gateway_topolo
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
 _default_hermes_root_is_opt_data = late("_default_hermes_root_is_opt_data", "hermes_cli.web_server_files")
-_load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
 _probe_gateway_health = late("_probe_gateway_health", "hermes_cli.web_server_gateway")
 _require_token = late("_require_token")
 _resolve_profile_dir = late("_resolve_profile_dir", "hermes_cli.web_server_profiles")
@@ -56,7 +56,6 @@ _resolve_restart_drain_timeout = late("_resolve_restart_drain_timeout", "hermes_
 _spawn_hermes_action = late("_spawn_hermes_action", "hermes_cli.web_server_gateway")
 _ssh_runtime_intact = late("_ssh_runtime_intact")
 app = LateState("app")  # the FastAPI instance (app.state.*)
-check_config_version = late("check_config_version", "hermes_cli.config")
 get_hermes_home = late("get_hermes_home", "hermes_cli.config")
 _profile_cli_args = late("_profile_cli_args", "hermes_cli.web_server_profiles")
 get_install_id = late("get_install_id")
@@ -359,11 +358,6 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
     gateway_running = liveness.running
     remote_health_body: dict | None = liveness.health_body
 
-    try:
-        configured = await run_in_threadpool(_load_configured_gateway_platforms)
-    except Exception:
-        configured = None
-
     # Prefer the detailed health endpoint response (has full state) when the local runtime
     # status file is absent or stale (cross-container).
     runtime = local_runtime
@@ -413,8 +407,19 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
             # housekeeping thread wedged while the file still says 'running' (#113372). Same arm
             # as ``hermes gateway status`` so the sidebar strip and the CLI agree.
             gateway_heartbeat_stale_s = runtime_status_heartbeat_age_s(runtime)
+        platforms = runtime.get("platforms") or {}
+        configured = None
+        # Namespaced adapters use their own grammar. Only plain names that can
+        # actually be projected need the expensive validated configuration.
+        if (gateway_running or gateway_state == "startup_failed") and any(
+            isinstance(key, str) and ":" not in key for key in platforms
+        ):
+            try:
+                configured = await read_display_field(configured_names, profile_dir)
+            except Exception:
+                pass  # Preserve the existing unavailable-config projection.
         gateway_platforms = _project_gateway_platforms(
-            runtime.get("platforms") or {}, configured, gateway_running, gateway_state)
+            platforms, configured, gateway_running, gateway_state)
         gateway_exit_reason = None if gateway_state == "stopped" else runtime.get("exit_reason")
         # Contract: gateway_updated_at is RFC3339 string | null, never a number. ``runtime``
         # may be the local gateway_state.json (legacy gateways wrote epoch floats; hand
@@ -534,11 +539,11 @@ async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
         pass
 
 
-def _status_local_reads() -> dict[str, Any]:
-    """The probe's synchronous local reads: the raw config.yaml stamp, the install method, the
+def _status_local_reads(versions: tuple[int, int]) -> dict[str, Any]:
+    """The probe's remaining synchronous local reads: the install method, the
     auth store and (first call only) git provenance. Run on a worker thread: on the event loop that
     also serves the session WebSocket they stalled every Desktop request behind the disk (#143561)."""
-    current_ver, latest_ver = check_config_version()
+    current_ver, latest_ver = versions
     return {"version": get_version_info().base_version, "config_version": current_ver,
             "latest_config_version": latest_ver,
             "can_update_hermes": not _dashboard_local_update_managed_externally(),
@@ -644,7 +649,8 @@ async def get_status(profile: Optional[str] = None,
         status_scope.__enter__()
 
     try:
-        local = await run_in_threadpool(_status_local_reads)
+        versions = await read_display_field(schema_versions, profile_dir)
+        local = await run_in_threadpool(_status_local_reads, versions)
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
