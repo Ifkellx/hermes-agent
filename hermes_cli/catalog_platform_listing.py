@@ -130,6 +130,20 @@ def available_catalog_platforms(provided: Optional[Collection[str]] = None) -> l
     title. A removed (kill-listed) entry, one for another OS or one this Hermes is too old for is left
     out: its install would be refused, and so is an entry installed and enabled here that this process
     has not loaded (:func:`installed_catalog_names`). Never raises; an unreadable catalog lists nothing."""
+    return available_catalog_platform_suggestions(catalog_platform_inventory(provided))
+
+
+def catalog_platform_inventory(provided: Optional[Collection[str]] = None) -> frozenset[str]:
+    """Snapshot the platform and enabled-install names belonging to the bound profile."""
+    return (provided_platforms() if provided is None else frozenset(provided)) | installed_catalog_names()
+
+
+def available_catalog_platform_suggestions(have: frozenset[str]) -> list[CatalogPlatform]:
+    """Filter marketplace suggestions against a snapshot of the current profile's inventory.
+
+    Resolution may perform remote and filesystem I/O. Keep the caller's profile scope
+    bound, but do not hold a profile mutation lock across this advisory lookup.
+    """
     from hermes_cli.default_plugins import fetch_allowed
     from hermes_cli.memory_provider_migration import _install_command
     from hermes_cli.plugin_catalog import load_catalog_live, match_removed, resolved_removed_entries
@@ -137,7 +151,6 @@ def available_catalog_platforms(provided: Optional[Collection[str]] = None) -> l
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
-    have = (provided_platforms() if provided is None else frozenset(provided)) | installed_catalog_names()
     entries = [e for e in load_catalog_live() if e.category == "platform" and e.name not in have]
     offered: list[tuple[Any, Badge]] = []
     for entry in entries:

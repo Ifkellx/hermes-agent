@@ -469,3 +469,87 @@ def test_credential_write_on_default_profile_is_not_hot_served(client, isolated_
                       json={"enabled": True, "env": {"TELEGRAM_BOT_TOKEN": _VALID_WORKER_BOT_TOKEN}})
     assert resp.status_code == 200
     assert resp.json()["hot_served"] is False
+
+
+def test_slow_marketplace_does_not_block_config_reads(client, isolated_profiles, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from hermes_cli import plugin_catalog
+    from hermes_cli.web_routers import messaging
+    from hermes_constants import get_hermes_home
+
+    profile = "worker_alpha"
+    home = isolated_profiles[profile]
+    started = Event()
+    release = Event()
+
+    def signature(bound_home):
+        assert bound_home == home
+        return "before-marketplace"
+
+    def catalog():
+        assert get_hermes_home() == home
+        started.set()
+        assert release.wait(20)
+        return []
+
+    monkeypatch.setattr(messaging, "platform_list_signature", signature)
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", catalog)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        request = pool.submit(client.get, f"/api/messaging/platforms?profile={profile}")
+        try:
+            assert started.wait(15), "Request never reached the marketplace"
+            config = pool.submit(client.get, f"/api/config?profile={profile}")
+            assert config.result(timeout=10).status_code == 200
+            assert not request.done()  # GET config did not wait for marketplace
+        finally:
+            release.set()
+        response = request.result(timeout=10)
+    assert response.status_code == 200
+    assert response.json()["signature"] == "before-marketplace"
+    assert response.json()["env_path"] == str(home / ".env")
+    assert response.json()["available"] == []
+
+
+@pytest.mark.asyncio
+async def test_marketplace_burst_leaves_shared_route_workers_free(client, isolated_profiles, monkeypatch):
+    import asyncio
+    import threading
+
+    import httpx
+
+    from hermes_cli import plugin_catalog, web_server
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def catalog():
+        calls.append(None)
+        started.set()
+        assert release.wait(20)
+        return []
+
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", catalog)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_server.app),
+                                 base_url="http://testserver", headers=dict(client.headers)) as api:
+        def messaging():
+            return api.get("/api/messaging/platforms?profile=worker_alpha")
+
+        first = asyncio.create_task(messaging())
+        queued = []
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            queued = [asyncio.create_task(messaging()) for _ in range(40)]
+            # Give every queued request a chance to be dispatched before testing the shared pool.
+            await asyncio.sleep(0.05)
+            response = await asyncio.wait_for(api.get("/api/config?profile=worker_alpha"), timeout=10)
+            assert response.status_code == 200
+            assert len(calls) == 1 and not first.done()
+        finally:
+            for task in queued:
+                task.cancel()
+            await asyncio.gather(*queued, return_exceptions=True)
+            release.set()
+        assert (await asyncio.wait_for(first, timeout=10)).status_code == 200

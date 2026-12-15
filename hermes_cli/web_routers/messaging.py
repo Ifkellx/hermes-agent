@@ -6,6 +6,7 @@ Extracted from ``hermes_cli.web_server``; helpers/state that tests monkeypatch o
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import urllib.parse
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -26,7 +28,8 @@ from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS as _LISTENER_MIRRORS
 from gateway.status import resolve_gateway_liveness, retained_gateway_state
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.catalog_platform_listing import (
-    available_catalog_platforms,
+    available_catalog_platform_suggestions,
+    catalog_platform_inventory,
     install_catalog_platform,
     platform_list_signature,
 )
@@ -987,6 +990,16 @@ async def cancel_telegram_onboarding(pairing_id: str):
 # ── platform list / update / test ──────────────────────────────
 
 
+# Retain the original single-marketplace-reader admission (the live catalog
+# backs off on failed downloads), but use a dedicated worker so requests
+# waiting for marketplace data do not occupy the shared route executor.
+_marketplace_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="messaging-marketplace")
+
+
+def _marketplace_suggestions(inventory: frozenset[str]) -> list[dict[str, Any]]:
+    return [row.to_dict() for row in available_catalog_platform_suggestions(inventory)]
+
+
 @router.get("/api/messaging/platforms")
 async def get_messaging_platforms(profile: Optional[str] = None):
     # Profile-scoped so the global profile switcher shows the TARGET profile's channel state.
@@ -995,20 +1008,26 @@ async def get_messaging_platforms(profile: Optional[str] = None):
         # credentials/state, not the root install's. load_env() honors the HERMES_HOME contextvar override;
         # the gateway status readers do NOT (they resolve process-level paths), so the profile directory is
         # passed explicitly for those (#71211).
-        with _profile_scope(profile) as scoped_dir:
-            # Taken before the list is built: a move while it builds shows up as a changed signature on
-            # the page's next poll instead of being lost.
-            signature = platform_list_signature(get_hermes_home())
-            return {
-                "signature": signature,
-                "env_path": str(get_env_path()),
-                "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
-                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
-                # Catalog platforms this profile can add: picking one installs it (POST below).
-                "available": [row.to_dict() for row in available_catalog_platforms()],
-            }
+        from hermes_cli.web_server_profiles import _SKILLS_PROFILE_LOCK
 
-    return await asyncio.to_thread(_run)
+        with _config_profile_scope(profile) as scoped_dir:
+            with _SKILLS_PROFILE_LOCK:
+                # Taken before the list is built: a move while it builds shows up as a changed
+                # signature on the page's next poll instead of being lost.
+                payload = {
+                    "signature": platform_list_signature(get_hermes_home()),
+                    "env_path": str(get_env_path()),
+                    "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
+                    "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
+                }
+                inventory = catalog_platform_inventory()
+            # Keep the profile and secret context, but the potentially remote marketplace lookup
+            # must not block unrelated config or skills reads. Install revalidates its own offer.
+            payload["available"] = _marketplace_suggestions(inventory)
+            return payload
+
+    request_context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_marketplace_executor, request_context.run, _run)
 
 
 @router.get("/api/messaging/platforms/signature")
