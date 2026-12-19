@@ -22,6 +22,8 @@ from typing import Any, Optional
 
 from agent.proxy_bypass import loopback_connect_kwargs
 from browser import session_cdp as _session_cdp
+from browser.executors import get_executor, is_local_executor
+from browser.session import session_ref_for
 from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tools import browser_harness_dirs
@@ -514,9 +516,23 @@ def _sweep_shared_browser_tabs() -> None:
         _prune_shared_browser_tabs(launcher_key, cdp_url, protected_ids=protected)
 
 
+def _release_executor_session(cache_key: str, session_info: dict[str, Any]) -> None:
+    """Hand this session's far side back to the executor registered for its provider.
+
+    Only a provider-registered executor holds anything off this host, so the local executor is a
+    no-op: local teardown (harness daemons, launcher, sandbox, cloud provider close) stays exactly
+    as it is, and no PID of another host is ever inspected, tracked or signalled here."""
+    ref = session_ref_for(cache_key, session_info)
+    executor = get_executor(ref)
+    if is_local_executor(executor):
+        return
+    _best_effort(f"Executor release for {cache_key}", lambda: executor.release(ref, ref.generation))
+
+
 def release_session_backend(cache_key: str, session_info: dict[str, Any]) -> None:
     """Release ``session_info``'s browser BY OBJECT (an unpublished session releases through this alone)."""
     _close_cloud_session(session_info)
+    _release_executor_session(cache_key, session_info)
     features = session_info.get("features") or {}
     if features.get("lightpanda"):
         from browser.lightpanda import stop_lightpanda

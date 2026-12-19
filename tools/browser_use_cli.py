@@ -4,6 +4,10 @@ https://browser-use.com), Hermes' only core browser tool.
 The harness speaks CDP to whatever ``browser.session`` resolved for the call: an operator
 ``BU_CDP_*`` endpoint, a ``/browser connect`` override, a cloud provider's session, or a local browser
 (real profile, Lightpanda, or the packaged Chromium started by ``browser.launcher``).
+
+The code itself runs on the local harness CLI unless the session's PROVIDER has a remote executor
+registered (``browser.executors``): the seam is the transport only, so the schema, the guards, the
+routing, the supervisor, the result and the session lifecycle stay here either way.
 """
 
 import contextlib
@@ -21,9 +25,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
+from agent.redact import redact_sensitive_text
+from agent.periodic_scheduler import schedule
 from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -32,7 +39,9 @@ from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
 from browser.lightpanda import merge_sane_path
 from browser import session_lifecycle
-from browser.session import REAL_PROFILE_SUFFIX, register_real_profile_session
+from browser.executors import (
+    CancelToken, ExecRequest, ExecResult, SessionRef, get_executor, is_local_executor)
+from browser.session import REAL_PROFILE_SUFFIX, register_real_profile_session, session_ref
 from browser.session_lifecycle import record_session_created_targets
 from tools.browser_use_shot import ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_command
 from utils import is_truthy_value
@@ -290,13 +299,18 @@ def browser_exec_available() -> bool:
     return _find_cli() is not None
 
 
+def _workspace_id(task_id: Optional[str]) -> str:
+    """Logical workspace name (the same sanitized task id ``_workspace_dir`` keys the local dir by):
+    what a remote executor receives, since host paths never leave this machine."""
+    return _TASK_ID_SAFE_RE.sub("_", str(task_id or "default"))[:80] or "default"
+
+
 def _workspace_dir(task_id: Optional[str]) -> Optional[str]:
     """Stable per-task scratch dir that persists across browser_exec calls"""
     if os.environ.get("BH_AGENT_WORKSPACE"):
         return os.environ["BH_AGENT_WORKSPACE"]
     try:
-        safe = _TASK_ID_SAFE_RE.sub("_", str(task_id or "default"))[:80] or "default"
-        path = Path(get_hermes_home()) / "cache" / "browser-use" / "workspace" / safe
+        path = Path(get_hermes_home()) / "cache" / "browser-use" / "workspace" / _workspace_id(task_id)
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
     except Exception as e:
@@ -540,15 +554,25 @@ def _attach_vault_supervisor(env: dict, task_id: Optional[str]) -> None:
         logger.debug("browser_exec: CDP supervisor attach failed (non-fatal): %s", exc)
 
 
-def _record_driven_tab(env: dict, task_id: Optional[str]) -> None:
+def _record_driven_tab(env: dict, task_id: Optional[str], target: Optional[str] = None) -> None:
     """Tell the task's vault supervisor which tab this exec's daemon drives, so a later
-    ``browser_vault`` fill lands in that tab rather than the first one on the origin."""
+    ``browser_vault`` fill lands in that tab rather than the first one on the origin. The local
+    harness reports that tab over its IPC socket; a remote executor reports it in its ``ExecResult``."""
     if not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL")):
         return
     from browser.supervisor import SUPERVISOR_REGISTRY
     supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
     if supervisor is not None:
-        supervisor.set_driven_target(harness_current_target(env))
+        supervisor.set_driven_target(target or harness_current_target(env))
+
+
+def _record_call_targets(session_cache_key: str, targets, env: dict) -> None:
+    """Attribute the page targets this call created to its session: the local harness writes them to
+    ``targets_log``, a remote executor returns them in its ``ExecResult``."""
+    if targets:
+        record_session_created_targets(
+            session_cache_key, targets, cdp_url=env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "",
+        )
 
 
 def _create_targets_log() -> Optional[str]:
@@ -848,10 +872,132 @@ def _no_code_error(code: str) -> Optional[str]:
     return None
 
 
+def _remote_call(session_cache_key: str, *, code: str, timeout_s: int, task_id: Optional[str],
+                 activate: str, prelude_applied: bool) -> Optional[tuple[Any, ExecRequest]]:
+    """``(executor, request)`` when a REMOTE executor serves this call, else ``None`` (today's local path).
+
+    The seam opens at the TRANSPORT only, after the session layer resolved the provider: the answer is
+    the recorded provider's name (``browser.executors.get_executor``), never URL text, an env var or a
+    flag the model passed. A local answer is not an executor at all — the core's own path runs byte
+    for byte — and a lookup that fails stays local, the safe way round: the code runs exactly where it
+    would have without any executor."""
+    try:
+        ref = session_ref(session_cache_key)
+        executor = get_executor(ref)
+    except Exception as exc:  # health: allow BLE001 -- a broken registration must never reroute a run
+        logger.warning("browser_exec: executor lookup failed for %s: %s", session_cache_key, exc)
+        return None
+    if is_local_executor(executor):
+        return None
+    return executor, _exec_request(code, ref, timeout_s=timeout_s, task_id=task_id, activate=activate,
+                                   prelude_applied=prelude_applied)
+
+
+def _exec_request(code: str, session_ref: SessionRef, *, timeout_s: int, task_id: Optional[str],
+                  activate: str, prelude_applied: bool) -> ExecRequest:
+    """What a remote executor gets: the code, the session identity and the limits — no host env, no
+    PYTHONPATH, no profile paths (those stay with the local harness child)."""
+    return ExecRequest(code=code, session_ref=session_ref, timeout_s=timeout_s,
+                       run_id=uuid.uuid4().hex, workspace_id=_workspace_id(task_id),
+                       activate=activate, prelude_applied=prelude_applied)
+
+
+def _outcome_unknown_error(detail: str) -> str:
+    """The result when a run was sent but its outcome is not known: it may ALREADY have run there."""
+    return tool_error(
+        f"The remote browser executor lost the outcome of this browser_exec call ({detail}). It may "
+        "already have run, so it was NOT retried locally: check the page and the workspace before "
+        "deciding whether to run it again.", outcome_unknown=True)
+
+
+def _dispatch_remote(executor: Any, request: ExecRequest, cancel: CancelToken,
+                     session_cache_key: str, env: dict, task_id: Optional[str]) -> dict[str, Any]:
+    """Run this call's code on the REMOTE executor: the local CLI subprocess is never started.
+
+    The core still materializes the result (``_materialize_result``) and still owns the supervisor
+    and target tracking. A transport loss after the request left this host is outcome-unknown: the
+    script may already have executed over there, so it is cancelled, reported as such, and NEVER
+    retried locally."""
+    try:
+        result = executor.execute(request, cancel=cancel)
+    except Exception as exc:  # health: allow BLE001 -- transport loss: outcome unknown, never rerun local
+        logger.warning("browser_exec: remote executor %s lost the run: %s",
+                       request.session_ref.provider, exc)
+        return {"error_result": _abandon_remote_run(executor, request, cancel, str(exc))}
+    if result.outcome_unknown:
+        return {"error_result": _abandon_remote_run(executor, request, cancel,
+                                                    "the executor reported the outcome as unknown")}
+    _record_call_targets(session_cache_key, result.created_targets, env)
+    if result.current_target:
+        _record_driven_tab(env, task_id, result.current_target)
+    return {"exec": result}
+
+
+def _abandon_remote_run(executor: Any, request: ExecRequest, cancel: CancelToken, detail: str) -> str:
+    """Give up on a sent run: cancel it on the other host and report the outcome as unknown."""
+    cancel.cancel()
+    _quiet(lambda: executor.cancel(request.run_id), None, "browser_exec: executor cancel failed")
+    return _outcome_unknown_error(detail)
+
+
+def _dispatch_local(cmd: list[str], code: str, env: dict, timeout: int, *,
+                    session_cache_key: str, task_id: Optional[str]) -> ExecResult:
+    """Run this call's code on the LOCAL harness CLI — today's dispatch, unchanged: register the
+    daemon this call drives, start its ownership poll, pipe the code into the CLI in its own process
+    group and clean up after it. Supervisor attach, the created-targets log, the ownership poll and
+    the ``finally`` are local-only: a remote executor owns no local process or temp file."""
+    with _driven_daemons_lock:
+        _driven_daemons[daemon_identity(env)] = hermes_home_key()
+    targets_log = _create_targets_log()
+    if targets_log:
+        env[CREATED_TARGETS_ENV] = targets_log
+    # The first call starts the daemon and may run long (navigation, user code): own it as soon as
+    # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
+    owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
+    try:
+        proc = _run_cli_killing_process_group(cmd, code, env, timeout)
+    finally:
+        env.pop(CREATED_TARGETS_ENV, None)
+        owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
+        _record_call_targets(session_cache_key, _consume_created_targets(targets_log), env)
+        _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
+    return ExecResult(stdout=proc.stdout, stderr=proc.stderr or "", exit_code=proc.returncode)
+
+
+def _materialize_result(result: ExecResult, *, started: float, workspace: Optional[str],
+                        session: str, route_key: str) -> Any:
+    """The tool result for one run's output — the same for the local harness and a remote executor:
+    browser_vault fill registers injected values with this forced model-egress boundary (so stdout is
+    redacted, and raw stdout is kept only for screenshot-path detection), stderr is capped, and a
+    screenshot written during the call attaches natively for vision models."""
+    reply: dict[str, Any] = {
+        "success": result.exit_code == 0,
+        "exit_code": result.exit_code,
+        "output": redact_sensitive_text(result.stdout, force=True),
+    }
+    reported_workspace = result.workspace or workspace
+    if reported_workspace:
+        reply["workspace"] = reported_workspace
+    if session:
+        reply["session"] = session
+    reply.update(_take_real_profile_note(route_key))
+    stderr = redact_sensitive_text((result.stderr or "").strip(), force=True)
+    if len(stderr) > _STDERR_CAP_CHARS:
+        stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
+    if stderr:
+        reply["stderr"] = stderr
+    screenshot = result.screenshot_path or _find_screenshot(result.stdout, started)
+    if screenshot:
+        reply["screenshot_path"] = screenshot
+        native = _native_screenshot_result(reply, screenshot)
+        if native is not None:
+            return native
+    return tool_result(reply)
+
+
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
-    from agent.redact import redact_sensitive_text
     from tools.context import hosted_tool_refusal
     from tools.registry import tool_error, tool_result
     # A direct (non-dispatch) entry meets the same allowlist, before any setup.
@@ -897,7 +1043,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         code = _OWN_TAB_PREAMBLE + code
     # Every backend: capture_screenshot() falls back to jpeg instead of hanging on a png a hidden tab never
     # renders; only on a cloud browser does it (and new_tab) bring the tab to the front (tools/browser_use_shot.py).
-    cmd = harness_command(cmd, activate=env.pop(_CLOUD_BROWSER_SENTINEL, None) or ACTIVATE_NEVER)
+    activate = env.pop(_CLOUD_BROWSER_SENTINEL, None) or ACTIVATE_NEVER
+    cmd = harness_command(cmd, activate=activate)
     session_cache_key = (env.pop(_REAL_PROFILE_KEY_SENTINEL, None)
                          or _backend_cache_key(task_id, session, sidecar=local_sidecar))
 
@@ -912,21 +1059,20 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
+    cancel = CancelToken()
+    # The executor seam opens here, AFTER the route resolved the provider: a remote executor
+    # registered for this session's provider takes the code and no local CLI is started.
+    remote = _remote_call(session_cache_key, code=code, timeout_s=timeout, task_id=task_id,
+                          activate=activate, prelude_applied=bool(session and not private_browser))
 
     def dispatch() -> dict[str, Any]:
         _attach_vault_supervisor(env, task_id)
-        with _driven_daemons_lock:
-            daemon = daemon_identity(env)
-            _driven_daemons[daemon] = hermes_home_key()
-        targets_log = _create_targets_log()
-        if targets_log:
-            env[CREATED_TARGETS_ENV] = targets_log
-        # The first call starts the daemon and may run long (navigation, user code): own it as soon as
-        # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
-        from agent.periodic_scheduler import schedule
-        owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
+        if remote is not None:
+            executor, request = remote
+            return _dispatch_remote(executor, request, cancel, session_cache_key, env, task_id)
         try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+            return {"exec": _dispatch_local(cmd, code, env, timeout,
+                                            session_cache_key=session_cache_key, task_id=task_id)}
         except subprocess.TimeoutExpired:
             return {"error_result": tool_error(
                 f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
@@ -935,53 +1081,21 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
             )}
         except OSError as e:
             return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
-        finally:
-            env.pop(CREATED_TARGETS_ENV, None)
-            owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
-            if created := _consume_created_targets(targets_log):
-                record_session_created_targets(
-                    session_cache_key, created,
-                    cdp_url=env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "",
-                )
-            _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
     if bot_desktop_browser:
         from browser.session import run_fenced
         dispatched = run_fenced({"features": {"local": True}}, dispatch)
     else:
         dispatched = dispatch()
-    _reload_if_republished(env, generation)
-    _own_harness_daemon(env)
-    if "proc" not in dispatched:
+    if remote is None:  # local ownership/reload: nothing local was spawned for a remote run
+        _reload_if_republished(env, generation)
+        _own_harness_daemon(env)
+    if "exec" not in dispatched:
         if "error_result" in dispatched:
             return dispatched["error_result"]
-        return tool_result(dispatched)
-    proc = dispatched["proc"]
-
-    # browser_vault fill registers injected values with this forced model-egress
-    # boundary. Preserve raw stdout only for screenshot-path detection below.
-    result = {
-        "success": proc.returncode == 0,
-        "exit_code": proc.returncode,
-        "output": redact_sensitive_text(proc.stdout, force=True),
-    }
-    if workspace:
-        result["workspace"] = workspace
-    if session:
-        result["session"] = session
-    result.update(_take_real_profile_note(route_key))
-    stderr = redact_sensitive_text((proc.stderr or "").strip(), force=True)
-    if len(stderr) > _STDERR_CAP_CHARS:
-        stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
-    if stderr:
-        result["stderr"] = stderr
-    screenshot = _find_screenshot(proc.stdout, started)
-    if screenshot:
-        result["screenshot_path"] = screenshot
-        native = _native_screenshot_result(result, screenshot)
-        if native is not None:
-            return native
-    return tool_result(result)
+        return tool_result(dispatched)  # the Bot Desktop lease fence's own refusal
+    return _materialize_result(dispatched["exec"], started=started, workspace=workspace, session=session,
+                               route_key=route_key)
 
 
 _HEADER_BASE = (
@@ -1096,7 +1210,7 @@ BROWSER_EXEC_SCHEMA: dict[str, Any] = {
 # browser_exec is additionally gated at tool-definition time — sessions whose toolsets
 # lack ``terminal`` never see it (tools.schemas._compute_tool_definitions). check_fn only
 # answers "is browser-harness importable"; surface policy lives with the session.
-from tools.registry import registry
+from tools.registry import registry, tool_error, tool_result
 
 
 # The LOCAL browser this context's browser_exec call ran on ("local" Chromium or "lightpanda", from its session),

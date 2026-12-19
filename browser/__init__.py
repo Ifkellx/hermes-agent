@@ -2,6 +2,8 @@
 
 - ``session``: one browser session per task for ``browser_exec``, always carrying a ``cdp_url``.
 - ``session_lifecycle``: inactivity janitor, orphan reap, per-session teardown and the exit sweep.
+- ``executors``: the optional remote-executor seam (transport only) for ``browser_exec`` runs, chosen by
+  the session's provider; the local harness path is its default.
 - ``session_cdp``: user-supplied CDP endpoints (``/browser connect``), dialog policy, supervisor start and stop.
 - ``session_cloud``: ``browser.*`` config knobs and cloud browser provider resolution.
 - ``session_sandbox``: the bot's Chromium inside the terminal backend's sandbox.

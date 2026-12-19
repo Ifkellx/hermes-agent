@@ -1,0 +1,448 @@
+"""Contract tests for the optional remote-executor seam of ``browser_exec``.
+
+The seam is the TRANSPORT only. ``browser.executors`` keeps a registry of provider name → factory;
+``tools.browser_use_cli.browser_exec`` asks it AFTER the session layer resolved the provider, and
+when the answer is the local core path it runs today's path untouched. Everything else — the public
+schema, the guards, the routing, the CDP supervisor, target tracking, redaction, screenshots,
+errors and the session lifecycle — has to stay the core's, for a local run and a remote one alike.
+"""
+
+import json
+import stat
+import sys
+import time
+
+import pytest
+
+import tools.browser_use_cli as bu_cli
+from browser import executors, session as bs, session_cloud as bs_cloud, session_cdp as bs_cdp
+from browser import session_lifecycle as lifecycle
+
+
+class _Provider:
+    """A cloud provider that names itself, as a plugin one does."""
+
+    name = "instabox"
+
+    def __init__(self):
+        self.created = []
+        self.closed = []
+
+    def create_session(self, cache_key):
+        self.created.append(cache_key)
+        return {"session_name": "bb_1", "bb_session_id": "bb-1",
+                "cdp_url": f"wss://provider.example/cdp/{cache_key}", "features": {}}
+
+    def close_session(self, session_id):
+        self.closed.append(session_id)
+
+
+class FakeExecutor:
+    """A remote executor that records what it was asked and answers with ``result`` or raises."""
+
+    def __init__(self, result=None, error=None):
+        self.result = result if result is not None else executors.ExecResult("", "", 0)
+        self.error = error
+        self.requests = []
+        self.tokens = []
+        self.cancel_calls = []
+        self.releases = []
+
+    def execute(self, request, *, cancel):
+        self.requests.append(request)
+        self.tokens.append(cancel)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def cancel(self, run_id):
+        self.cancel_calls.append(run_id)
+        return "cancelled"
+
+    def release(self, session_ref, generation):
+        self.releases.append((session_ref, generation))
+
+
+def _fake_cli(tmp_path, body):
+    """An executable fake browser-use CLI; it echoes its stdin in the tests that inspect the code."""
+    script = tmp_path / "browser-use"
+    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return str(script)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_route_state(monkeypatch):
+    """browser_exec keeps route/daemon/session state in module globals: start each test from empty."""
+    monkeypatch.setattr(bu_cli, "_exec_route_is_sidecar", {})
+    monkeypatch.setattr(bu_cli, "_driven_daemons", {})
+    monkeypatch.setattr(bu_cli, "_real_profile_fallback", {})
+    monkeypatch.setattr(bu_cli, "_real_profile_note_delivered", set())
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable])
+    monkeypatch.setattr(bs_cdp, "_live_overrides", {})
+    monkeypatch.setattr(bs_cdp, "_live_generations", {})
+    bs._active_sessions.clear()
+    yield
+    bs._active_sessions.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fake_supervisor(monkeypatch):
+    """The vault supervisor is the core's: record the attach and the driven tab instead of opening a
+    CDP WebSocket against a fake endpoint (15 s start timeout)."""
+    from browser import supervisor as browser_supervisor
+
+    attached, driven = [], []
+
+    class _Supervisor:
+        def set_driven_target(self, target):
+            driven.append(target)
+
+    class _Registry:
+        def get_or_start(self, task_id, cdp_url, **kw):
+            attached.append((task_id, cdp_url))
+
+        def get(self, task_id):
+            return _Supervisor()
+
+        def stop(self, task_id):
+            pass
+
+        def stop_all(self):
+            pass
+
+    monkeypatch.setattr(browser_supervisor, "SUPERVISOR_REGISTRY", _Registry())
+    return attached, driven
+
+
+@pytest.fixture
+def provider_backend(monkeypatch):
+    """A configured ``instabox`` provider whose sessions the REAL session layer publishes, so the
+    provider name on the record is stamped by ``_create_cloud_session_or_fallback`` as in production."""
+    provider = _Provider()
+    monkeypatch.setattr(bs_cdp, "get_cdp_override", lambda: "")
+    monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: url)
+    monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
+    monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: provider)
+    monkeypatch.setattr(bs, "_create_chromium_session", lambda key: bs._session_record(
+        "h", f"ws://127.0.0.1:47000/devtools/browser/{key}", {"local": True}))
+    return provider
+
+
+@pytest.fixture
+def register_executor():
+    """Register a test executor for a provider name; the registry is emptied again afterwards."""
+    registered = []
+
+    def register(provider, **kw):
+        fake = FakeExecutor(**kw)
+        executors.register_browser_executor(provider, lambda ref: fake)
+        registered.append(provider)
+        return fake
+
+    yield register
+    for name in registered:
+        executors.unregister_browser_executor(name)
+
+
+def _ref(provider, key="k", features=frozenset()):
+    return executors.SessionRef(key=key, provider=provider, provider_session_id="bb-1", generation=0,
+                               features=features, home_key="h")
+
+
+# ── Public surface ─────────────────────────────────────────────────────────────────────────────────
+
+class TestPublicSurface:
+    def test_schema_and_overrides_keep_their_public_shape(self, monkeypatch):
+        """The seam is invisible to the model: same tool name, same parameters, no new property."""
+        monkeypatch.setattr(bu_cli, "_description_header", lambda: "header")
+        params = bu_cli.BROWSER_EXEC_SCHEMA["parameters"]
+        assert bu_cli.BROWSER_EXEC_SCHEMA["name"] == "browser_exec"
+        assert set(params["properties"]) == {"code", "session", "timeout_s"}
+        assert params["required"] == ["code"]
+
+        monkeypatch.setattr(bu_cli, "_real_profile_consented", lambda: False)
+        assert bu_cli._dynamic_schema_overrides() == {"description": "header" + bu_cli._HELPERS_DIGEST}
+
+        monkeypatch.setattr(bu_cli, "_real_profile_consented", lambda: True)
+        consented = bu_cli._dynamic_schema_overrides()
+        assert set(consented["parameters"]["properties"]) == {"code", "session", "timeout_s", "local"}
+        assert "local" not in params["properties"]  # the module's own schema stays untouched
+
+    def test_local_executor_is_the_default_and_never_runs_code(self):
+        """No registration → the core's own path; the marker's execute() is not a transport."""
+        executor = executors.get_executor(_ref("instabox"))
+        assert isinstance(executor, executors.LocalHarnessExecutor)
+        assert executors.is_local_executor(executor) and executors.is_local_executor(None)
+        with pytest.raises(RuntimeError):
+            executor.execute(None, cancel=executors.CancelToken())
+
+    def test_registration_selects_by_provider_name_only(self, register_executor):
+        fake = register_executor("instabox")
+        assert executors.get_executor(_ref("instabox")) is fake
+        assert executors.get_executor(_ref("INSTABOX ")) is fake  # the name is normalized
+        for other in ("browser-use", "browserbase", "local", "", "ws://instabox/cdp/1"):
+            assert isinstance(executors.get_executor(_ref(other)), executors.LocalHarnessExecutor), other
+        # a URL/key/feature on the ref is never what selects an executor
+        assert isinstance(executors.get_executor(_ref("local", key="instabox")),
+                          executors.LocalHarnessExecutor)
+        with pytest.raises(ValueError):
+            executors.register_browser_executor("local", lambda ref: fake)
+        with pytest.raises(ValueError):
+            executors.register_browser_executor("  ", lambda ref: fake)
+        with pytest.raises(TypeError):
+            executors.register_browser_executor("other", object())
+
+    def test_exec_request_fields_carry_no_host_env_or_paths(self):
+        assert executors.ExecRequest._fields == ("code", "session_ref", "timeout_s", "run_id",
+                                                 "workspace_id", "activate", "prelude_applied")
+        assert executors.SessionRef._fields == ("key", "provider", "provider_session_id",
+                                                "generation", "features", "home_key")
+        assert "outcome_unknown" in executors.ExecResult._fields
+
+    def test_cancel_token_reports_and_waits_for_cancellation(self):
+        token = executors.CancelToken()
+        assert token.cancelled is False and token.wait(0.01) is False
+        token.cancel()
+        assert token.cancelled is True and token.wait(0) is True
+        token.cancel()  # idempotent
+        assert token.cancelled is True
+
+
+# ── Session identity ──────────────────────────────────────────────────────────────────────────────
+
+class TestSessionRef:
+    def test_session_record_carries_provider_session_id_features_and_generation(self, provider_backend):
+        info = bs.get_session_info("t-gen")
+
+        assert info["provider"] == "instabox"
+        ref = bs.session_ref("t-gen")
+        assert (ref.key, ref.provider, ref.provider_session_id) == ("t-gen", "instabox", "bb-1")
+        assert ref.features == frozenset() and ref.generation == 0
+
+        bs_cdp.set_live_cdp_override("http://127.0.0.1:9222")  # /browser connect publishes
+        assert bs.session_ref("t-gen").generation == ref.generation + 1
+
+    def test_local_and_unrecorded_sessions_are_the_local_provider(self, provider_backend):
+        local = bs._session_record("h", "ws://127.0.0.1:47000/devtools/browser/k", {"local": True})
+        assert local["provider"] == "local"
+        assert bs.session_ref_for("k", local).features == frozenset({"local"})
+        assert bs.session_ref_for("k", {"features": {"local": True}}).provider == "local"
+        assert bs.session_ref("never-resolved").provider == "local"
+
+
+# ── Local path is unchanged ───────────────────────────────────────────────────────────────────────
+
+class TestLocalPathUnchanged:
+    def test_no_executor_runs_the_local_cli_and_reports_its_output(self, tmp_path, monkeypatch):
+        cli = _fake_cli(tmp_path, 'code=$(cat)\necho "got:$code"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(bu_cli, "_read_browser_cfg", dict)
+        monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: None)
+        monkeypatch.setattr(bs, "get_session_info", lambda key: {
+            "cdp_url": f"ws://127.0.0.1:47000/devtools/browser/{key}", "features": {"local": True}})
+
+        result = json.loads(bu_cli.browser_exec('print("hi")'))
+
+        assert result["success"] is True and result["exit_code"] == 0
+        assert 'got:print("hi")' in result["output"]
+
+    def test_local_provider_session_still_uses_the_cli(self, tmp_path, monkeypatch, register_executor):
+        """A session whose recorded provider is ``local`` is driven by the harness CLI even when
+        another provider has an executor registered."""
+        fake = register_executor("instabox")
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "local ran"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(bu_cli, "_read_browser_cfg", dict)
+        monkeypatch.setattr(bs_cdp, "get_cdp_override", lambda: "")
+        monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: None)
+        monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective",
+                            lambda: {"browser": {}})
+        monkeypatch.setattr(bs, "_create_chromium_session", lambda key: bs._session_record(
+            "h", f"ws://127.0.0.1:47000/devtools/browser/{key}", {"local": True}))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", session="r7k2"))
+
+        assert fake.requests == []
+        assert result["output"].strip() == "local ran" and result["session"] == "r7k2"
+        assert len(bu_cli._driven_daemons) == 1  # the local harness daemon was tracked
+
+    def test_private_url_sidecar_stays_local_even_for_a_provider_with_an_executor(
+            self, tmp_path, monkeypatch, provider_backend, register_executor):
+        """A private URL sends the whole call to the hybrid local sidecar: its session record is a
+        LOCAL one, so no executor is selected however the cloud provider is named."""
+        fake = register_executor("instabox")
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\nprintf "%s" "${BU_NAME:-default}"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(bs_cdp, "get_cdp_override_raw", lambda: "")
+        monkeypatch.setattr(bs_cloud, "auto_local_for_private_urls", lambda: True)
+
+        result = json.loads(bu_cli.browser_exec('new_tab("http://192.168.0.1:9120/login")', task_id="t"))
+
+        assert fake.requests == []
+        assert result["success"] is True and result["output"] == "_local_default"
+
+
+# ── Guards run before the transport ──────────────────────────────────────────────────────────────
+
+class TestGuardsBeforeTheExecutor:
+    def test_empty_code_is_refused_before_any_executor(self, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        assert "No code provided" in json.loads(bu_cli.browser_exec("   "))["error"]
+        assert fake.requests == []
+
+    def test_hosted_scope_refusal_comes_first(self, monkeypatch, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        monkeypatch.setattr("tools.context.hosted_tool_refusal",
+                            lambda name: f"{name} is not available to a hosted agent: sandbox only")
+        assert "hosted agent" in json.loads(bu_cli.browser_exec("print(1)"))["error"]
+        assert fake.requests == []
+
+    def test_blocked_url_is_refused_before_any_executor(self, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        result = json.loads(bu_cli.browser_exec(
+            'new_tab("http://169.254.169.254/latest/meta-data/")', task_id="t-blocked"))
+        assert "cloud metadata" in result["error"]
+        assert fake.requests == []
+
+
+# ── Remote transport ─────────────────────────────────────────────────────────────────────────────
+
+class TestRemoteTransport:
+    def test_provider_session_runs_on_its_executor_and_never_locally(
+            self, monkeypatch, provider_backend, register_executor, _fake_supervisor):
+        attached, driven = _fake_supervisor
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout="remote says hi\n", stderr="", exit_code=0,
+            created_targets=("tab-2",), current_target="tab-2"))
+        local_runs = []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+        recorded = []
+        monkeypatch.setattr(bu_cli, "record_session_created_targets",
+                            lambda key, targets, **kw: recorded.append((key, tuple(targets), kw)))
+
+        result = json.loads(bu_cli.browser_exec("print('hi')", task_id="t-remote", timeout_s=30))
+
+        assert result["success"] is True and result["exit_code"] == 0
+        assert result["output"] == "remote says hi\n" and result["workspace"].endswith("t-remote")
+        assert local_runs == [] and bu_cli._driven_daemons == {}
+        request = fake.requests[0]
+        assert (request.code, request.timeout_s, request.workspace_id) == ("print('hi')", 30, "t-remote")
+        assert request.session_ref.provider == "instabox"
+        assert request.session_ref.provider_session_id == "bb-1"
+        assert request.run_id and request.prelude_applied is False
+        assert recorded == [("t-remote", ("tab-2",),
+                             {"cdp_url": "wss://provider.example/cdp/t-remote"})]
+        assert driven == ["tab-2"]
+        assert ("t-remote", "wss://provider.example/cdp/t-remote") in attached
+
+    def test_result_is_materialized_by_the_core_like_a_local_run(self, provider_backend,
+                                                                 register_executor):
+        """Redaction, the stderr cap and the exit_code/success shape all come from the core."""
+        from agent import redact
+
+        secret = "vault-filled-password-112693"
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout=f"stdout={secret}\n", stderr="boom " * 2000, exit_code=3))
+        redact.register_vault_redaction_value(secret)
+        try:
+            result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-mat"))
+        finally:
+            redact.clear_vault_redaction_values()
+
+        assert len(fake.requests) == 1
+        assert result["success"] is False and result["exit_code"] == 3
+        assert secret not in json.dumps(result) and "«redacted-vault-secret»" in result["output"]
+        assert result["stderr"].endswith("… (stderr truncated)") and len(result["stderr"]) < 4200
+        assert "boom" in result["stderr"]
+
+    def test_a_screenshot_the_executor_delivered_attaches_as_usual(self, tmp_path, monkeypatch,
+                                                                    provider_backend, register_executor):
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(b"\x89PNG fake")
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="", stderr="", exit_code=0, screenshot_path=str(shot)))
+        monkeypatch.setattr("tools.vision_tools._should_use_native_vision_fast_path", lambda: False)
+
+        result = json.loads(bu_cli.browser_exec("print(capture_screenshot())", task_id="t-shot"))
+
+        assert result["screenshot_path"] == str(shot)
+
+    def test_transport_loss_is_outcome_unknown_and_never_reruns_locally(
+            self, monkeypatch, provider_backend, register_executor):
+        fake = register_executor("instabox", error=RuntimeError("connection reset by peer"))
+        local_runs = []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-loss"))
+
+        assert result["outcome_unknown"] is True
+        assert "connection reset by peer" in result["error"] and "NOT retried locally" in result["error"]
+        assert local_runs == [] and bu_cli._driven_daemons == {}
+        assert len(fake.requests) == 1  # sent once, never re-sent
+        assert fake.cancel_calls == [fake.requests[0].run_id]
+        assert fake.tokens[0].cancelled is True
+
+    def test_unknown_outcome_reported_by_the_executor_is_never_rerun_either(
+            self, monkeypatch, provider_backend, register_executor):
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout="half", stderr="", exit_code=0, outcome_unknown=True))
+        local_runs = []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-unknown"))
+
+        assert result["outcome_unknown"] is True and local_runs == []
+        assert fake.cancel_calls == [fake.requests[0].run_id]
+        assert fake.tokens[0].cancelled is True
+
+    def test_other_providers_keep_the_local_path(self, tmp_path, monkeypatch, provider_backend,
+                                                 register_executor):
+        """An executor registered for one provider never serves another provider's session."""
+        fake = register_executor("instabox")
+        provider_backend.name = "browserbase"
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "local ran"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-other"))
+
+        assert fake.requests == []
+        assert result["output"].strip() == "local ran"
+
+
+# ── Session lifecycle ────────────────────────────────────────────────────────────────────────────
+
+class TestExecutorLifecycle:
+    def test_teardown_releases_the_session_once(self, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        bs.get_session_info("t-rel")
+
+        lifecycle.cleanup_single_session("t-rel")
+
+        assert len(fake.releases) == 1
+        ref, generation = fake.releases[0]
+        assert (ref.key, ref.provider, generation) == ("t-rel", "instabox", ref.generation)
+        assert bu_cli._driven_daemons == {}
+
+    def test_cleanup_all_and_the_exit_sweep_release_remote_sessions(self, monkeypatch, provider_backend,
+                                                                   register_executor):
+        fake = register_executor("instabox")
+        monkeypatch.setattr(bs, "_cleanup_done", False)
+        monkeypatch.setattr(lifecycle, "reap_orphaned_browser_sessions", lambda: 0)
+        bs.get_session_info("t-all")
+
+        lifecycle.cleanup_all_browsers()
+        lifecycle.emergency_cleanup_all_sessions()
+        lifecycle.emergency_cleanup_all_sessions()  # idempotent
+
+        assert [ref.key for ref, _ in fake.releases] == ["t-all"]
+
+    def test_local_sessions_release_nothing_remote(self, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        monkeypatch_local = bs._session_record("h", "ws://127.0.0.1:47000/devtools/browser/t-l", {"local": True})
+        bs._active_sessions["t-l"] = monkeypatch_local
+
+        lifecycle.cleanup_single_session("t-l")
+
+        assert fake.releases == []
+        assert not bs._active_sessions.get("t-l")

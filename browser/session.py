@@ -26,6 +26,8 @@ import uuid
 from typing import Any, Callable, Optional
 
 from hermes_cli.config import DEFAULT_CONFIG
+from browser.executors import LOCAL_PROVIDER, SessionRef
+from browser.session_cdp import live_cdp_generation
 from browser.session_real_profile import real_profile_key
 from hermes_constants import hermes_home_key
 from utils import env_int
@@ -136,10 +138,12 @@ def ensure_screen_for_headed_chromium() -> None:
 
 # ── Session records ──────────────────────────────────────────────────────────────────────────────────
 
-def _session_record(prefix: str, cdp_url: Optional[str], features: dict[str, Any]) -> dict[str, Any]:
-    """Fresh session dict with a random ``<prefix>_<hex10>`` session name (log / Lightpanda identity)."""
+def _session_record(prefix: str, cdp_url: Optional[str], features: dict[str, Any],
+                    provider: str = LOCAL_PROVIDER) -> dict[str, Any]:
+    """Fresh session dict with a random ``<prefix>_<hex10>`` session name (log / Lightpanda identity).
+    ``provider`` is the backend that served it: what an executor is selected by (``browser.executors``)."""
     return {"session_name": f"{prefix}_{uuid.uuid4().hex[:10]}", "bb_session_id": None,
-            "cdp_url": cdp_url, "features": features}
+            "cdp_url": cdp_url, "features": features, "provider": provider}
 
 
 def is_local_sidecar_key(session_key: str) -> bool:
@@ -276,6 +280,8 @@ def _create_cloud_session_or_fallback(cache_key: str, provider) -> dict[str, Any
                                f"fallback also failed ({local_error})") from e
         return {**local, "fallback_from_cloud": True, "fallback_reason": str(e), "fallback_provider": provider_name}
     session_info = dict(session_info)
+    # Which backend served this session, for executor selection (a provider that names itself).
+    session_info.setdefault("provider", str(getattr(provider, "name", "") or ""))
     if session_info.get("cdp_url"):
         session_info["cdp_url"] = resolve_cdp_override(str(session_info["cdp_url"]))
     return session_info
@@ -288,7 +294,7 @@ def _create_session_for_key(cache_key: str, force_local: bool) -> dict[str, Any]
     override = get_cdp_override()
     if override and not force_local:
         logger.info("Created CDP browser session for %s", cache_key)
-        return _session_record("cdp", override, {"cdp_override": True})
+        return _session_record("cdp", override, {"cdp_override": True}, provider="cdp")
     if force_local:
         return _create_local_session(cache_key, allow_real_profile=False)
     provider = get_cloud_provider()
@@ -399,6 +405,30 @@ def get_session_info(cache_key: Optional[str] = None) -> dict[str, Any]:
     if not (session_info.get("features") or {}).get("local"):
         ensure_cdp_supervisor(key)
     return session_info
+
+
+def session_ref_for(cache_key: str, session_info: dict[str, Any]) -> SessionRef:
+    """The executor-facing identity of ONE session record: its provider, the provider's own session
+    id, its features, and the CDP generation this profile is on now. Built from the record itself, so
+    teardown can name a session whose entry is already gone."""
+    home_key = str(session_info.get("home_key") or hermes_home_key())
+    return SessionRef(
+        key=cache_key,
+        provider=str(session_info.get("provider") or LOCAL_PROVIDER).strip().lower(),
+        provider_session_id=str(session_info.get("bb_session_id") or ""),
+        generation=live_cdp_generation(home_key),
+        features=frozenset(name for name, on in (session_info.get("features") or {}).items() if on),
+        home_key=home_key,
+    )
+
+
+def session_ref(cache_key: Optional[str] = None) -> SessionRef:
+    """``session_ref_for`` of the ACTIVE session under ``cache_key``. A key with no session record is
+    this host's own path: no provider, no features (nothing but the local harness could serve it)."""
+    key = cache_key or "default"
+    with _cleanup_lock:
+        info = dict(_active_sessions.get(key) or {})
+    return session_ref_for(key, info)
 
 
 def _atexit_cleanup() -> None:
