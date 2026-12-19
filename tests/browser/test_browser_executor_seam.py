@@ -10,7 +10,9 @@ errors and the session lifecycle — has to stay the core's, for a local run and
 import base64
 import hashlib
 import json
+import os
 import stat
+import subprocess
 import sys
 import time
 
@@ -152,9 +154,9 @@ def register_executor():
         executors.unregister_browser_executor(name)
 
 
-def _ref(provider, key="k", features=frozenset()):
+def _ref(provider, key="k", features=frozenset(), home_key="h"):
     return executors.SessionRef(key=key, provider=provider, provider_session_id="bb-1", generation=0,
-                               features=features, home_key="h")
+                               features=features, home_key=home_key)
 
 
 # ── Public surface ─────────────────────────────────────────────────────────────────────────────────
@@ -671,4 +673,290 @@ class TestProviderOwnEndpointScheme:
             assert bs_cdp.is_cdp_endpoint(real) is True, real
         for other in ("", "   ", "unix:///tmp/cdp.sock", "pipe://hermes"):
             assert bs_cdp.is_cdp_endpoint(other) is False, other
+
+
+# ── The registry belongs to one profile and can be taken back ─────────────────────────────────────
+
+_PROFILE_A = "/home/a/.hermes"
+_PROFILE_B = "/home/b/.hermes"
+
+
+class TestProfileScopedRegistry:
+    """One process serves several profiles: a registration answers ONLY in the profile that made it,
+    and a plugin unload/reload has a handle to take exactly its own registration back."""
+
+    def test_a_registration_answers_only_in_the_profile_that_made_it(self):
+        made = executors.register_browser_executor("instabox", lambda ref: "A", home_key=_PROFILE_A)
+        try:
+            assert executors.get_executor(_ref("instabox", home_key=_PROFILE_A)) == "A"
+            assert isinstance(executors.get_executor(_ref("instabox", home_key=_PROFILE_B)),
+                              executors.LocalHarnessExecutor)
+            assert executors.registered_executors(_PROFILE_A) == {"instabox": made.factory}
+            assert executors.registered_executors(_PROFILE_B) == {}
+        finally:
+            made.unregister()
+
+    def test_an_unkeyed_registration_lives_in_this_processes_profile(self):
+        made = executors.register_browser_executor("instabox", lambda ref: "here")
+        try:
+            assert made.home_key == executors.profile_home_key() and made.home_key
+            # a ref that names no real profile key (a placeholder, or none at all) is answered here
+            assert executors.get_executor(_ref("instabox")) == "here"
+            assert executors.get_executor(_ref("instabox", home_key="")) == "here"
+        finally:
+            made.unregister()
+
+    def test_unregistering_one_profile_runs_its_closer_and_leaves_the_other(self):
+        closed = []
+        first = executors.register_browser_executor("instabox", lambda ref: "A", home_key=_PROFILE_A,
+                                                    closer=lambda: closed.append("a"))
+        second = executors.register_browser_executor("instabox", lambda ref: "B", home_key=_PROFILE_B,
+                                                     closer=lambda: closed.append("b"))
+        try:
+            assert first.unregister() is True
+            assert closed == ["a"]                  # the closer freed what the registration held
+            assert isinstance(executors.get_executor(_ref("instabox", home_key=_PROFILE_A)),
+                              executors.LocalHarnessExecutor)
+            assert executors.get_executor(_ref("instabox", home_key=_PROFILE_B)) == "B"
+            assert first.unregister() is False and closed == ["a"]   # idempotent, never twice
+        finally:
+            second.unregister()
+
+    def test_a_stale_handle_never_removes_the_factory_a_reload_installed(self):
+        """A teardown racing a reload removes nothing: the reload's factory keeps serving the profile."""
+        stale = executors.register_browser_executor("instabox", lambda ref: "old", home_key=_PROFILE_A)
+        fresh = executors.register_browser_executor("instabox", lambda ref: "new", home_key=_PROFILE_A)
+        try:
+            assert executors.get_executor(_ref("instabox", home_key=_PROFILE_A)) == "new"
+            assert executors.registered_executors(_PROFILE_A) == {"instabox": fresh.factory}
+            assert stale.unregister() is False
+            assert executors.get_executor(_ref("instabox", home_key=_PROFILE_A)) == "new"
+            assert fresh.unregister() is True
+            assert isinstance(executors.get_executor(_ref("instabox", home_key=_PROFILE_A)),
+                              executors.LocalHarnessExecutor)
+        finally:
+            executors.unregister_browser_executor("instabox", home_key=_PROFILE_A)
+
+    def test_a_closer_that_raises_never_leaves_the_registration_behind(self):
+        def boom():
+            raise RuntimeError("closer exploded")
+
+        made = executors.register_browser_executor("instabox", lambda ref: "A", home_key=_PROFILE_A,
+                                                  closer=boom)
+
+        assert made.unregister() is True
+        assert isinstance(executors.get_executor(_ref("instabox", home_key=_PROFILE_A)),
+                          executors.LocalHarnessExecutor)
+
+    def test_the_registration_object_is_the_identity_of_a_registration(self):
+        made = executors.register_browser_executor("instabox", lambda ref: "A", home_key=_PROFILE_A)
+        try:
+            assert executors.executor_registration(_ref("instabox", home_key=_PROFILE_A)) is made
+            assert executors.executor_registration(_ref("instabox", home_key=_PROFILE_B)) is None
+            assert executors.executor_registration(_ref("local", home_key=_PROFILE_A)) is None
+            assert "closer=no" in repr(made)
+            with pytest.raises(TypeError):
+                executors.register_browser_executor("instabox", lambda ref: "A", home_key=_PROFILE_A,
+                                                    closer="not callable")
+            executors.unregister_browser_executor("instabox", home_key=_PROFILE_A)
+            assert executors.executor_registration(_ref("instabox", home_key=_PROFILE_A)) is None
+        finally:
+            executors.unregister_browser_executor("instabox", home_key=_PROFILE_A)
+
+
+# ── An explicit endpoint owns the session, a stale registration never takes it away ───────────────
+
+class TestExplicitLocalRoute:
+    def test_a_cdp_override_wins_over_a_session_cached_for_a_remote_provider(
+            self, tmp_path, monkeypatch, provider_backend, register_executor):
+        """``/browser connect`` / ``browser.cdp_url`` publish an endpoint; the route resolver then
+        short-circuits WITHOUT touching the session cache, so the record cached under this key still
+        names the provider that served it before. The executor registered for that name must not take
+        the call away from the endpoint the user chose."""
+        fake = register_executor("instabox")
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "local ran"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        bs.get_session_info("t-override")          # a provider session already cached for this key
+        assert bs.session_ref("t-override").provider == "instabox"
+        shared = "ws://127.0.0.1:9222/devtools/browser/shared"
+        monkeypatch.setattr(bs_cdp, "get_cdp_override", lambda: shared)
+        monkeypatch.setattr(bs_cdp, "get_cdp_override_raw", lambda: shared)
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-override"))
+
+        assert fake.requests == [] and fake.tokens == []
+        assert result["output"].strip() == "local ran"
+        assert bu_cli._driven_daemons  # the local harness daemon served it
+
+    def test_an_operator_bu_cdp_url_env_pins_the_call_locally(
+            self, tmp_path, monkeypatch, provider_backend, register_executor):
+        fake = register_executor("instabox")
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "env override ran"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        bs.get_session_info("t-env")
+        monkeypatch.setenv("BU_CDP_URL", "ws://127.0.0.1:9222/devtools/browser/env")
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-env"))
+
+        assert fake.requests == [] and result["output"].strip() == "env override ran"
+
+    def test_a_registration_left_by_another_profile_never_takes_this_profiles_call(
+            self, tmp_path, monkeypatch, provider_backend):
+        """A registration cached for another profile (a reload, a disabled plugin, a stale process)
+        is invisible here: the call runs on this host's harness exactly as it would with none."""
+        foreign = executors.register_browser_executor("instabox", lambda ref: FakeExecutor(),
+                                                      home_key=_PROFILE_B)
+        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "local ran"\n')
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+
+        try:
+            result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-foreign"))
+
+            assert result["output"].strip() == "local ran"
+            assert isinstance(executors.get_executor(bs.session_ref("t-foreign")),
+                              executors.LocalHarnessExecutor)
+        finally:
+            foreign.unregister()
+
+    def test_a_record_that_routes_locally_is_never_handed_to_an_executor(self):
+        """A record whose features say the browser is this host's (local, real profile, CDP override,
+        lightpanda, sandbox) is refused even if a provider name somehow matches a registration."""
+        for feature in ("local", "real_profile", "cdp_override", "lightpanda", "sandbox"):
+            ref = _ref("instabox", features=frozenset({feature}))
+            assert bu_cli._explicit_local_route(ref, False), feature
+        assert bu_cli._explicit_local_route(_ref("instabox"), True)      # local sidecar
+        assert bu_cli._explicit_local_route(_ref("instabox"), False) == ""  # plain provider session
+
+
+# ── A remote run starts nothing on this host ──────────────────────────────────────────────────────
+
+class TestRemoteNeedsNoLocalHarness:
+    def test_a_remote_run_needs_no_cli_no_daemon_and_no_local_scratch_dir(
+            self, tmp_path, monkeypatch, provider_backend, register_executor):
+        """The remote path owns the run: no harness CLI, no subprocess, no daemon to adopt or stop,
+        and no local scratch directory — only the workspace NAME travels to the other host."""
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout="remote ran\n", stderr="", exit_code=0))
+        home = tmp_path / "no-hermes-home"
+        spoiled = []
+        monkeypatch.delenv("BH_AGENT_WORKSPACE", raising=False)
+        monkeypatch.setattr(bu_cli, "get_hermes_home", lambda: home)
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: None)   # this host has no harness CLI
+        for name in ("_own_harness_daemon", "_own_harness_daemon_until_owned", "stop_driven_daemons",
+                     "harness_command", "_run_cli_killing_process_group", "_create_targets_log"):
+            monkeypatch.setattr(bu_cli, name,
+                                lambda *a, _n=name, **k: spoiled.append(_n))
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: spoiled.append("subprocess.Popen"))
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: spoiled.append("subprocess.run"))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-no-harness"))
+
+        assert result["success"] is True and result["output"] == "remote ran\n"
+        assert len(fake.requests) == 1 and len(fake.tokens) == 1
+        assert spoiled == []                      # nothing local was spawned, adopted or stopped
+        assert not home.exists()                  # no local workspace/daemon dir was made
+        assert bu_cli._driven_daemons == {}
+        assert result["workspace"].endswith("t-no-harness")
+
+    def test_a_local_call_still_needs_the_harness_cli(self, provider_backend, monkeypatch):
+        """The CLI check moved after the route decision, so the LOCAL path still refuses without it."""
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: None)
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-no-cli"))
+
+        assert "browser-harness is missing" in result["error"]
+
+    def test_a_remote_run_never_attaches_a_screenshot_found_in_this_hosts_tmp(
+            self, tmp_path, monkeypatch, provider_backend, register_executor):
+        """The sandbox's own ``capture_screenshot()`` names a file over THERE. A same-named file written
+        on THIS host during the call is not that screenshot: a remote run's image is only ever the path
+        the executor delivered (``ExecResult.screenshot_path``)."""
+        mirror = tmp_path / "shot.png"
+        mirror.write_bytes(_PNG_1X1)
+        written = time.time() + 5
+        os.utime(mirror, (written, written))          # looks like it appeared during the call
+        register_executor("instabox", result=executors.ExecResult(
+            stdout=f"screenshot saved to {mirror}\n", stderr="", exit_code=0))
+        monkeypatch.setattr("tools.vision_tools._should_use_native_vision_fast_path", lambda: True)
+
+        result = json.loads(bu_cli.browser_exec("print(capture_screenshot())", task_id="t-tmp-shot"))
+
+        assert result["output"] == f"screenshot saved to {mirror}\n"
+        assert "screenshot_path" not in result and "meta" not in result
+
+
+# ── A refusal before the send is not an unknown outcome ──────────────────────────────────────────
+
+class _RefusedBeforeSend(RuntimeError):
+    """The shape the plugin's ExecutorError has when it refused BEFORE ``POST /v1/runs``."""
+
+    run_submit = False
+    code = "workspace_incomplete"
+
+
+class TestRefusalBeforeSend:
+    def test_a_run_the_executor_never_sent_is_an_ordinary_error_not_outcome_unknown(
+            self, monkeypatch, provider_backend, register_executor):
+        """An untransferable workspace (or a refused lease) fails the call before anything was sent:
+        the model gets the reason, NOT an "it may already have run" and not a cancel."""
+        fake = register_executor("instabox", error=_RefusedBeforeSend(
+            "1 file(s) of the agent workspace cannot be transferred (huge.bin (too_large)): nothing was run"))
+        local_runs = []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-refused"))
+
+        assert result["code"] == "executor_refused"
+        assert "huge.bin" in result["error"] and "NOT run" in result["error"]
+        assert "outcome_unknown" not in json.dumps(result)
+        assert local_runs == [] and bu_cli._driven_daemons == {}
+        assert len(fake.requests) == 1                 # sent once, never re-sent
+        assert fake.cancel_calls == []                 # nothing was sent, so nothing to cancel
+        assert fake.tokens[0].cancelled is False
+
+    def test_a_failure_without_that_marker_is_still_outcome_unknown(
+            self, monkeypatch, provider_backend, register_executor):
+        """A plain transport error keeps its meaning: the run may have gone out, so it is unknown."""
+        fake = register_executor("instabox", error=RuntimeError("connection reset by peer"))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-loss2"))
+
+        assert result["outcome_unknown"] is True
+        assert fake.cancel_calls == [fake.requests[0].run_id]
+
+
+# ── A republished registration discards a result that arrives late ────────────────────────────────
+
+class TestStaleRegistration:
+    def test_a_result_that_arrives_after_a_reload_replaced_the_registration_is_discarded(
+            self, monkeypatch, provider_backend):
+        local_runs, recorded = [], []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+        monkeypatch.setattr(bu_cli, "record_session_created_targets", lambda *a, **k: recorded.append(a))
+
+        def reload_registration():
+            executors.register_browser_executor("instabox", lambda ref: FakeExecutor())
+
+        first = FakeExecutor(result=executors.ExecResult(
+            stdout="output from the old registration\n", stderr="", exit_code=0,
+            created_targets=("tab-old",), current_target="tab-old"), during=reload_registration)
+        executors.register_browser_executor("instabox", lambda ref: first)
+        try:
+            result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-reg"))
+        finally:
+            executors.unregister_browser_executor("instabox")
+
+        assert result["code"] == "stale_registration"
+        assert "old registration" not in json.dumps(result)
+        assert recorded == [] and local_runs == [] and bu_cli._driven_daemons == {}
+        assert len(first.requests) == 1                # sent once: never re-run, there or here
+
+    def test_an_unchanged_registration_keeps_its_result(self, provider_backend, register_executor):
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="fresh output\n", stderr="", exit_code=0))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-reg-fresh"))
+
+        assert result["success"] is True and result["output"] == "fresh output\n"
+        assert "stale_registration" not in json.dumps(result)
 

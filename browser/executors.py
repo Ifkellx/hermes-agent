@@ -11,13 +11,24 @@ harness subprocess.
 The default answer is ``LocalHarnessExecutor``: no remote transport, today's local path. An
 ``ExecRequest`` deliberately carries no host env, paths or credentials, so the local transport
 cannot be expressed through it — the local executor only marks "the core path".
+
+The registry is **scoped by profile** (``hermes_home_key()``): one process may serve several
+profiles, and a plugin loading in profile A registers a factory that reads A's settings, tokens and
+paths — it must never answer for profile B's session. ``register_browser_executor`` returns an
+``ExecutorRegistration`` handle whose ``unregister()`` drops exactly that registration (a reload's
+new registration survives an older handle's teardown), and the optional ``closer`` a plugin passes
+runs when the registration is removed, so the connections and threads behind it are freed with it.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import threading
 from typing import Any, Callable, NamedTuple, Optional, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 # The provider name of every session this host runs itself. Never a remote executor's name.
 LOCAL_PROVIDER = "local"
@@ -138,7 +149,70 @@ class LocalHarnessExecutor:
 
 _LOCAL = LocalHarnessExecutor()
 
-_executors: dict[str, Callable[[SessionRef], Any]] = {}
+
+def profile_home_key() -> str:
+    """This process's profile key (``hermes_home_key()``), or ``""`` when it cannot be resolved.
+
+    The key is what scopes a registration: the same profile string the session layer records on a
+    ``SessionRef.home_key``, so registration and lookup agree on which profile they belong to.
+    """
+    try:
+        from hermes_constants import hermes_home_key
+        return str(hermes_home_key() or "")
+    except Exception as exc:  # health: allow BLE001 -- an unresolvable home must not break a lookup
+        logger.debug("browser.executors: profile key unavailable: %s", exc)
+        return str(os.environ.get("HERMES_HOME") or "")
+
+
+def _registration_scope(home_key: Optional[str]) -> str:
+    """The scope a ``register_*``/``unregister_*`` call acts on: ``home_key``, else this profile."""
+    raw = str(home_key or "").strip()
+    return raw or profile_home_key()
+
+
+def _lookup_scope(session_ref: Any) -> str:
+    """The scope a lookup acts on.
+
+    A ``SessionRef`` that names a real profile (a path key, as ``hermes_home_key`` always produces)
+    is matched in THAT profile only: a profile never borrows another profile's executor, however the
+    registration was left behind (a reload, a plugin disabled in one profile, a stale test). A ref
+    that names no profile — or a placeholder that is not a profile key — is answered by this
+    process's own profile.
+    """
+    home = str(getattr(session_ref, "home_key", "") or "").strip()
+    if home and ("/" in home or (os.sep in home) or ("\\" in home)):
+        return home
+    return profile_home_key()
+
+
+class ExecutorRegistration:
+    """One profile's registration of a remote executor for a provider name.
+
+    The handle ``register_browser_executor`` returns: ``unregister()`` removes THAT registration and
+    runs the ``closer`` the plugin gave it (the factory's own teardown: leases released, heartbeat
+    threads stopped, keep-alive sockets closed). It never removes a newer registration a reload put
+    in the same slot, so an unload racing a reload cannot leave the profile with no executor.
+    """
+
+    __slots__ = ("closer", "factory", "home_key", "provider")
+
+    def __init__(self, provider: str, home_key: str, factory: Callable[[SessionRef], Any],
+                 closer: Optional[Callable[[], Any]] = None):
+        self.provider = provider
+        self.home_key = home_key
+        self.factory = factory
+        self.closer = closer
+
+    def unregister(self) -> bool:
+        """Drop this registration (idempotent); True when it was still the registered one."""
+        return unregister_browser_executor(self.provider, home_key=self.home_key, factory=self.factory)
+
+    def __repr__(self) -> str:  # never the factory's repr: it can hold a token getter
+        return (f"<ExecutorRegistration provider={self.provider!r} profile={self.home_key!r} "
+                f"closer={'yes' if self.closer is not None else 'no'}>")
+
+
+_executors: dict[tuple[str, str], ExecutorRegistration] = {}
 _executors_lock = threading.Lock()
 
 
@@ -147,11 +221,18 @@ def is_local_executor(executor: Any) -> bool:
     return executor is None or isinstance(executor, LocalHarnessExecutor)
 
 
-def register_browser_executor(provider: str, factory: Callable[[SessionRef], Any]) -> None:
+def register_browser_executor(provider: str, factory: Callable[[SessionRef], Any], *,
+                              home_key: Optional[str] = None,
+                              closer: Optional[Callable[[], Any]] = None) -> ExecutorRegistration:
     """Register ``factory`` (``SessionRef -> BrowserCodeExecutor``) for the provider NAME ``provider``.
 
-    A plugin calls this at load time; registering the same provider again replaces its factory
-    (reloads re-register). ``LOCAL_PROVIDER`` is refused: that name means this host's own path."""
+    A plugin calls this at load time, inside its own profile: ``home_key`` defaults to this process's
+    profile (``profile_home_key()``), and only that profile's sessions can resolve the executor.
+    Registering the same provider again in the same profile replaces its factory (reloads
+    re-register) and returns a handle for the new one; ``closer`` (optional) is what frees the
+    resources behind the registration when it is removed. ``LOCAL_PROVIDER`` is refused: that name
+    means this host's own path.
+    """
     name = (provider or "").strip().lower()
     if not name:
         raise ValueError("register_browser_executor needs a provider name")
@@ -160,24 +241,71 @@ def register_browser_executor(provider: str, factory: Callable[[SessionRef], Any
                          "registers under its provider's name")
     if not callable(factory):
         raise TypeError("register_browser_executor needs a factory callable (SessionRef -> executor)")
+    if closer is not None and not callable(closer):
+        raise TypeError("register_browser_executor closer must be callable")
+    scope = _registration_scope(home_key)
+    registration = ExecutorRegistration(name, scope, factory, closer)
     with _executors_lock:
-        _executors[name] = factory
+        _executors[(scope, name)] = registration
+    return registration
 
 
-def unregister_browser_executor(provider: str) -> None:
-    """Drop ``provider``'s registered factory (plugin unload, test isolation)."""
+def unregister_browser_executor(provider: str, *, home_key: Optional[str] = None,
+                                factory: Optional[Callable[[SessionRef], Any]] = None) -> bool:
+    """Drop ``provider``'s registered factory for this profile (plugin unload, teardown, test isolation).
+
+    ``factory`` narrows it to one registration: a teardown that races a reload removes nothing when
+    the slot already holds the reload's factory. Removing a registration runs its ``closer``
+    (best effort: teardown must never raise). True when a registration was removed.
+    """
+    name = (provider or "").strip().lower()
+    if not name:
+        return False
+    scope = _registration_scope(home_key)
     with _executors_lock:
-        _executors.pop((provider or "").strip().lower(), None)
+        registration = _executors.get((scope, name))
+        if registration is None:
+            return False
+        if factory is not None and registration.factory is not factory:
+            return False
+        _executors.pop((scope, name), None)
+    if registration.closer is not None:
+        try:
+            registration.closer()
+        except Exception as exc:  # health: allow BLE001 -- teardown boundary: one failure must not stop the rest
+            logger.warning("browser.executors: closer for %s (%s) failed: %s", name, scope, exc)
+    return True
 
 
 def get_executor(session_ref: SessionRef) -> Any:
-    """The executor for ``session_ref``'s provider, else ``LocalHarnessExecutor``.
+    """The executor for ``session_ref``'s provider IN ITS PROFILE, else ``LocalHarnessExecutor``.
 
-    Selection is by the provider the session layer recorded — never by a CDP URL, an env var or a
-    flag the model passed. The factory is called per lookup and its answer is used as-is."""
+    Selection is by the provider the session layer recorded, in the profile that recorded it —
+    never by a CDP URL, an env var or a flag the model passed. A registration left behind by another
+    profile/plugin load is invisible: the answer is the local path, the safe way round. The factory
+    is called per lookup and its answer is used as-is.
+    """
+    registration = executor_registration(session_ref)
+    return _LOCAL if registration is None else registration.factory(session_ref)
+
+
+def executor_registration(session_ref: SessionRef) -> Optional[ExecutorRegistration]:
+    """The registration that serves ``session_ref``, or ``None`` when it is this host's own path.
+
+    The registration OBJECT is the identity of a registration: a plugin reload installs a new one and
+    the old one stops answering, so a caller that captured it can tell an in-flight run's registration
+    was replaced (or dropped) while the run was away.
+    """
     name = str(getattr(session_ref, "provider", "") or "").strip().lower()
     if not name or name == LOCAL_PROVIDER:
-        return _LOCAL
+        return None
     with _executors_lock:
-        factory = _executors.get(name)
-    return _LOCAL if factory is None else factory(session_ref)
+        return _executors.get((_lookup_scope(session_ref), name))
+
+
+def registered_executors(home_key: Optional[str] = None) -> dict[str, Callable[[SessionRef], Any]]:
+    """``{provider: factory}`` for one profile (default: this one) — diagnostics and tests only."""
+    scope = _registration_scope(home_key)
+    with _executors_lock:
+        return {name: reg.factory for (key, name), reg in _executors.items() if key == scope}
+
