@@ -26,6 +26,17 @@ in its snapshot, and exposing a `browser_dialog` tool for explicit responses.
 |---|---|---|---|---|
 | Local Chromium (launched by Hermes for `browser_exec`) / `/browser connect` | ✓ | ✓ full workflow | ✓ | ✓ |
 | Browserbase | ✓ (via bridge) | ✓ full workflow (via bridge) | ✓ | ✓ |
+| A provider's per-session browser (the session record's `cdp_url`, including a remote executor's router URL) | ✓ | ✓ full workflow | ✓ | ✓ |
+
+**A provider's own endpoint.** A `BrowserProvider`'s `create_session()` publishes a real `cdp_url`
+(a cloud browser's `wss://…`, or — for a provider that serves the browser from another host — a
+router URL under the session prefix that this host can dial). The supervisor attaches to it like any
+other CDP browser, so `browser_vault` fill, `browser_dialog`, `browser_cdp` and target tracking work
+for a provider session and for a remote-executed `browser_exec` run alike: *where the Python runs*
+is the transport (`browser.executors`, selected by the recorded provider name), *which browser it
+drives* is the `cdp_url`. A provider that publishes an endpoint with its own non-CDP scheme
+(`unix://`, `pipe://`, …) is skipped by `is_cdp_endpoint` — no discovery probe, no connect attempt —
+and the vault tools report their `supervisor_required` refusal as before.
 
 **Browserbase quirk.** Browserbase's CDP proxy uses Playwright internally and
 auto-dismisses native dialogs within ~10ms, so `Page.handleJavaScriptDialog`
@@ -203,6 +214,16 @@ omitted.
 `browser_dialog` and `browser_cdp` gate on CDP reachability (the supervisor
 can only run when a CDP endpoint is reachable). Without one, the dialog tool is
 hidden — no schema bloat.
+
+The gate is raw (no network I/O: `check_fn`s run at every startup) and opens when
+either a static endpoint is configured (`/browser connect`, `BROWSER_CDP_URL`,
+`browser.cdp_url`) **or** a cloud provider is configured: its per-session browser
+publishes its own `cdp_url`. At call time `browser_cdp` resolves the endpoint as
+*static override first, else the task's session `cdp_url`* (resolved through
+`resolve_cdp_override`, the same WebSocket the supervisor holds), so a provider
+session — a remote executor's router URL included — needs no `browser.cdp_url`.
+A provider whose endpoint is not CDP at all (`is_cdp_endpoint` is False) still
+answers "No CDP endpoint is available".
 
 ## Cross-origin iframe interaction
 

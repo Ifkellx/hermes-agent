@@ -241,9 +241,9 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
 def _ensure_supervisor(task_id: str):
     """The supervisor for ``task_id`` (browser_exec attaches one on every call), attaching one on demand to
     the task's session CDP endpoint when none is running. None when no endpoint is known; a fill then
-    refuses rather than touching argv. A session endpoint this host cannot dial as CDP (a remote
-    provider's own ``executor://<session>``) is no endpoint: the fill refuses the same way, without a
-    doomed attach."""
+    refuses rather than touching argv. A remote provider's session publishes a real endpoint too (the
+    router URL under the session prefix), so its fill attaches like any other provider session's; only
+    an endpoint this host cannot dial as CDP (a provider's own scheme) is refused, without a doomed try."""
     from browser.supervisor import SUPERVISOR_REGISTRY
 
     supervisor = SUPERVISOR_REGISTRY.get(task_id)

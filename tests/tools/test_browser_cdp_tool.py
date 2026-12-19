@@ -809,3 +809,58 @@ def test_check_fn_false_when_browser_requirements_fail(monkeypatch):
         browser_session_cdp, "get_cdp_override_raw", lambda: "ws://localhost:9222/devtools/browser/x"
     )
     assert browser_cdp_tool._browser_cdp_check() is False
+
+
+def test_check_fn_true_when_a_cloud_provider_publishes_the_sessions_endpoint(monkeypatch):
+    """A provider's per-session browser has its own ``cdp_url`` (a remote executor's router URL
+    included): the tools are offered with no static override configured."""
+    from browser import session_cloud as bs_cloud
+
+    monkeypatch.setattr(browser_use_cli, "browser_exec_available", lambda: True)
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override_raw", lambda: "")
+    monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: object())
+    assert browser_cdp_tool._browser_cdp_check() is True
+
+
+def test_check_fn_false_with_neither_an_override_nor_a_provider(monkeypatch):
+    from browser import session_cloud as bs_cloud
+
+    monkeypatch.setattr(browser_use_cli, "browser_exec_available", lambda: True)
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override_raw", lambda: "")
+    monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: None)
+    assert browser_cdp_tool._browser_cdp_check() is False
+
+
+def test_endpoint_falls_back_to_the_tasks_session_endpoint(monkeypatch):
+    """No static override: the call talks to the task's own published endpoint (a provider
+    session's, resolved exactly like the supervisor resolves it) instead of refusing."""
+    from browser import session as bs, session_cdp as bs_cdp
+
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override", lambda: "")
+    monkeypatch.setattr(bs_cdp, "resolve_cdp_override",
+                        lambda url: "ws://127.0.0.1:9224/t-x/devtools/browser/y")
+    monkeypatch.setattr(bs, "session_for_task",
+                        lambda task_id: {"cdp_url": "http://127.0.0.1:9224/t-x"} if task_id == "t-x" else {})
+    seen = []
+
+    async def fake_call(endpoint, method, params, target_id, timeout):
+        seen.append((endpoint, method))
+        return {"targetInfos": []}
+
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", fake_call)
+    monkeypatch.setattr(browser_url_policy, "eval_ssrf_guard_active", lambda: False)
+
+    result = json.loads(browser_cdp_tool.browser_cdp(method="Target.getTargets", task_id="t-x"))
+
+    assert result["success"] is True
+    assert seen == [("ws://127.0.0.1:9224/t-x/devtools/browser/y", "Target.getTargets")]
+
+
+def test_a_session_endpoint_that_is_not_cdp_is_refused(monkeypatch):
+    """A provider's own non-CDP scheme is no endpoint: the helpful error, no call attempted."""
+    from browser import session as bs
+
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override", lambda: "")
+    monkeypatch.setattr(bs, "session_for_task", lambda task_id: {"cdp_url": "pipe://t-x"})
+    result = json.loads(browser_cdp_tool.browser_cdp(method="Target.getTargets", task_id="t-x"))
+    assert "No CDP endpoint is available" in result["error"]

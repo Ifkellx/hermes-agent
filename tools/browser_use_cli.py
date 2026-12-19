@@ -562,9 +562,9 @@ def _attach_vault_supervisor(env: dict, task_id: Optional[str]) -> None:
     """Attach the per-task CDP supervisor to the browser this exec drives so ``browser_vault`` fill has
     a secret-capable WebSocket (never argv) into the SAME browser. Only CDP-routed backends expose an
     endpoint; BU direct-cloud (BU_AUTOSPAWN) does not, and the vault tools report ``supervisor_required``.
-    A remote provider's sessions publish their own scheme (``executor://<session>``), which no CDP
-    socket hangs off: nothing is attached for it, so the vault keeps its own refusal instead of the core
-    spending a discovery probe and a doomed connect attempt on every call."""
+    A provider whose browser runs on another host publishes a REAL CDP endpoint too (the router URL
+    under the session prefix), so its remote runs get the same supervisor — vault fill, dialogs and
+    ``browser_cdp`` work there; only a provider's own non-CDP scheme is skipped (``is_cdp_endpoint``)."""
     cdp = env.get("BU_CDP_WS") or env.get("BU_CDP_URL")
     if not cdp:
         return

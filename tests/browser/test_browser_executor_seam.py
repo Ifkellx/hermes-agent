@@ -251,6 +251,15 @@ class TestSessionRef:
         assert bs.session_ref_for("k", {"features": {"local": True}}).provider == "local"
         assert bs.session_ref("never-resolved").provider == "local"
 
+    def test_session_provider_reads_the_record_without_resolving(self, provider_backend):
+        """A reader, never a resolver: it answers from the record alone (no session created, nothing
+        dialled), and never from URL text — a remote provider publishes a real endpoint too."""
+        assert bs.session_provider("never-resolved") == ""
+        bs.get_session_info("t-prov")
+        assert bs.session_provider("t-prov") == "instabox"
+        bs._active_sessions["k-local"] = bs._session_record("h", "ws://127.0.0.1:1/x", {"local": True})
+        assert bs.session_provider("k-local") == "local"
+
 
 # ── Local path is unchanged ───────────────────────────────────────────────────────────────────────
 
@@ -647,32 +656,159 @@ class TestTargetTrackingParity:
         assert set(result) == {"success", "exit_code", "output", "workspace"}
 
 
-# ── A remote provider's own endpoint scheme is not a CDP endpoint ─────────────────────────────────
+# ── A provider's own non-CDP scheme is not a CDP endpoint ─────────────────────────────────────────
 
 class TestProviderOwnEndpointScheme:
-    def test_no_supervisor_is_attached_to_an_executor_scheme_endpoint(
+    def test_no_supervisor_is_attached_to_a_non_cdp_scheme(
             self, monkeypatch, provider_backend, register_executor, _fake_supervisor):
-        """A provider serving its browser off this host records its own scheme (``executor://<session>``).
-        No CDP socket hangs off it, so the core spends no discovery probe and no connect attempt on it:
-        the vault tools then report their own ``supervisor_required``."""
+        """A provider that publishes its OWN scheme (no CDP socket hangs off it) gets no supervisor:
+        the core spends no discovery probe and no connect attempt on it, and the vault tools keep
+        their own ``supervisor_required`` refusal. A real endpoint is a different story — see
+        ``TestRemoteSessionRealEndpoint``."""
         attached, driven = _fake_supervisor
         probes = []
         monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: probes.append(url) or url)
         fake = register_executor("instabox", result=executors.ExecResult(stdout="remote ran\n", stderr="",
                                                                         exit_code=0))
         bs._active_sessions[bu_cli._backend_cache_key("t-exec")] = bs._session_record(
-            "bb", "executor://instabox-1", {}, provider="instabox")
+            "bb", "pipe://instabox-1", {}, provider="instabox")
 
         result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-exec"))
 
         assert len(fake.requests) == 1 and result["output"] == "remote ran\n"
-        assert attached == [] and driven == [] and probes == []
-        assert bs_cdp.is_cdp_endpoint("executor://instabox-1") is False
+        assert list(attached) == [] and driven == [] and probes == []
+        assert bs_cdp.is_cdp_endpoint("pipe://instabox-1") is False
         for real in ("ws://127.0.0.1:9222/devtools/browser/x", "wss://gw.example/cdp/1", "http://127.0.0.1:9222",
                      "127.0.0.1:9222"):
             assert bs_cdp.is_cdp_endpoint(real) is True, real
         for other in ("", "   ", "unix:///tmp/cdp.sock", "pipe://hermes"):
             assert bs_cdp.is_cdp_endpoint(other) is False, other
+
+
+# ── A remote session publishes a REAL CDP endpoint: supervisor, vault and dialogs attach ──────────
+
+class TestRemoteSessionRealEndpoint:
+    """The remote executor changes WHERE the Python runs, never the browser: the session publishes
+    this host's router URL under its session prefix, so every CDP-side feature attaches to the same
+    browser the executor drives."""
+
+    def test_the_published_endpoint_is_a_real_router_url_not_a_scheme(
+            self, monkeypatch, provider_backend, register_executor):
+        register_executor("instabox")
+        probes = []
+        monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: probes.append(url) or url)
+        provider_backend.create_session = lambda key: {
+            "session_name": "bb_1", "bb_session_id": "bb-1",
+            "cdp_url": f"http://127.0.0.1:9224/{key}", "features": {"remote_executor": True}}
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-real-ep"))
+
+        assert result["success"] is True
+        record = bs._active_sessions["t-real-ep"]
+        assert record["cdp_url"] == "http://127.0.0.1:9224/t-real-ep"
+        assert record["provider"] == "instabox"
+        assert bs_cdp.is_cdp_endpoint(record["cdp_url"]) is True
+        assert "http://127.0.0.1:9224/t-real-ep" in probes  # resolved like any provider endpoint
+        assert not record["cdp_url"].startswith("executor://")
+
+    def test_the_supervisor_attaches_and_the_driven_tab_is_recorded(
+            self, monkeypatch, provider_backend, register_executor, _fake_supervisor):
+        attached, driven = _fake_supervisor
+        probes = []
+
+        def resolve(url):
+            probes.append(url)
+            return url if url.startswith("ws") else f"ws://127.0.0.1:9224/{url.rsplit('/', 1)[-1]}/devtools/browser/x"
+
+        monkeypatch.setattr(bs_cdp, "resolve_cdp_override", resolve)
+        provider_backend.create_session = lambda key: {
+            "session_name": "bb_1", "bb_session_id": "bb-1",
+            "cdp_url": f"http://127.0.0.1:9224/{key}", "features": {"remote_executor": True}}
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout="remote ran\n", stderr="", exit_code=0,
+            created_targets=("T-1",), current_target="T-1"))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-real-sup"))
+
+        # the route stayed remote: an http endpoint never diverts the call to the local path
+        assert len(fake.requests) == 1 and result["output"] == "remote ran\n"
+        assert bu_cli._driven_daemons == {}
+        assert ("t-real-sup", "ws://127.0.0.1:9224/t-real-sup/devtools/browser/x") in attached
+        assert driven == ["T-1"]
+
+    def test_vault_ensure_supervisor_attaches_for_a_real_session_endpoint(self, monkeypatch, _fake_supervisor):
+        """``browser_vault._ensure_supervisor`` used to fail closed on a non-CDP scheme. A remote
+        session's real endpoint is dialable, so the on-demand attach succeeds and a fill has its
+        secret-capable WebSocket."""
+        from tools import browser_vault_tool
+
+        started, sentinel = [], object()
+
+        class _Registry:
+            def get(self, task_id):
+                return None  # nothing attached yet: the vault attaches on demand
+
+            def get_or_start(self, task_id, cdp_url, **kw):
+                started.append((task_id, cdp_url))
+                return sentinel
+
+            def stop(self, task_id):
+                pass
+
+        monkeypatch.setattr("browser.supervisor.SUPERVISOR_REGISTRY", _Registry())
+        monkeypatch.setattr(bs_cdp, "resolve_cdp_override",
+                            lambda url: f"ws://127.0.0.1:9224/{url.rsplit('/', 1)[-1]}/devtools/browser/x")
+        bs._active_sessions["t-vault-on"] = bs._session_record(
+            "bb", "http://127.0.0.1:9224/t-vault-on", {"remote_executor": True}, provider="instabox")
+
+        assert browser_vault_tool._ensure_supervisor("t-vault-on") is sentinel
+        assert started == [("t-vault-on", "ws://127.0.0.1:9224/t-vault-on/devtools/browser/x")]
+
+        # and a provider's own non-CDP scheme is still refused, with no attach attempt at all
+        started.clear()
+        bs._active_sessions["t-vault-pipe"] = bs._session_record("bb", "pipe://t-vault-pipe", {},
+                                                                 provider="instabox")
+        assert browser_vault_tool._ensure_supervisor("t-vault-pipe") is None
+        assert started == []
+
+    def test_browser_dialog_answers_through_the_supervisor_of_a_remote_run(
+            self, monkeypatch, provider_backend, register_executor):
+        from tools import browser_dialog_tool
+
+        answers = []
+
+        class _Sup:
+            def set_driven_target(self, target):
+                pass
+
+            def respond_to_dialog(self, **kw):
+                answers.append(kw)
+                return {"ok": True, "dialog": {"type": "alert", "message": "hi"}}
+
+        class _Registry:
+            def get_or_start(self, task_id, cdp_url, **kw):
+                return _Sup()
+
+            def get(self, task_id):
+                return _Sup()
+
+            def stop(self, task_id):
+                pass
+
+        monkeypatch.setattr("browser.supervisor.SUPERVISOR_REGISTRY", _Registry())
+        monkeypatch.setattr(browser_dialog_tool, "SUPERVISOR_REGISTRY", _Registry())
+        register_executor("instabox", result=executors.ExecResult(stdout="remote ran\n", stderr="",
+                                                                 exit_code=0))
+
+        bu_cli.browser_exec("print(1)", task_id="t-dialog")
+
+        out = json.loads(browser_dialog_tool.browser_dialog(action="accept", task_id="t-dialog"))
+        assert out["success"] is True and out["dialog"] == {"type": "alert", "message": "hi"}
+        assert answers[0]["action"] == "accept"
+        # and the dialog tool (gated exactly like browser_cdp) is offered: a provider serves it
+        monkeypatch.setattr(bu_cli, "browser_exec_available", lambda: True)
+        monkeypatch.setattr(bs_cdp, "get_cdp_override_raw", lambda: "")
+        assert browser_dialog_tool._browser_dialog_check() is True
 
 
 # ── The registry belongs to one profile and can be taken back ─────────────────────────────────────

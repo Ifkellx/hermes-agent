@@ -107,7 +107,16 @@ class MyBackendProvider(BrowserProvider):
 `create_session()` must return at least `session_name`, `bb_session_id`, `cdp_url`, and `features`. Two quirks worth knowing:
 
 - **`bb_session_id` is a legacy key name** kept verbatim for backward compatibility with the browser session code — it holds *your* provider's session ID regardless of vendor. Don't rename it.
+- `cdp_url` is the **real** CDP endpoint of the session — the one the CDP supervisor, `browser_vault`, `browser_dialog` and `browser_cdp` attach to. If your browser lives on another host, publish an endpoint this host can reach (e.g. a local router URL under a session prefix); do not invent a private URL scheme, because nothing can dial it and the supervisor will skip it (`browser.session_cdp.is_cdp_endpoint`).
 - `create_session()` **may raise** — `ValueError` for missing credentials, `RuntimeError` for network/API failures. The dispatcher surfaces these to the user. This differs from `close_session`/`emergency_cleanup`, which must never raise.
+
+**Where the code runs is not the URL's business.** The session layer records the provider NAME that
+served a session (`provider` on the record, readable with `browser.session.session_provider(cache_key)`
+or `session_ref(cache_key).provider`). A plugin that runs `browser_exec`'s Python somewhere else — an
+out-of-host executor — registers a transport for that name with
+`browser.executors.register_browser_executor(provider, factory)` and it is selected by that recorded
+fact, never by the shape of `cdp_url`. So one session can have a real, dialable CDP endpoint *and*
+remote code execution at the same time.
 
 An optional `external_call_id` key supports managed-gateway billing.
 

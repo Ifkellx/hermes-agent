@@ -431,6 +431,24 @@ def session_ref(cache_key: Optional[str] = None) -> SessionRef:
     return session_ref_for(key, info)
 
 
+def session_provider(cache_key: Optional[str] = None) -> str:
+    """The backend that served the ACTIVE session under ``cache_key`` — its recorded ``provider``,
+    ``"local"`` when the session was built on this host, ``""`` when no session exists yet.
+
+    A reader, never a resolver: it answers from the session record alone, so a caller can decide
+    which transport serves a call WITHOUT creating a session or dialling anything. Never URL text
+    either: a remote provider's session publishes a REAL CDP endpoint (a router URL, dialable for
+    the supervisor and ``browser_cdp``), so no scheme distinguishes it.
+    """
+    key = cache_key or "default"
+    with _cleanup_lock:
+        info = dict(_active_sessions.get(key) or {})
+    recorded = str(info.get("provider") or "").strip().lower()
+    if recorded:
+        return recorded
+    return LOCAL_PROVIDER if info else ""
+
+
 def _atexit_cleanup() -> None:
     """atexit only — NO SIGINT/SIGTERM handlers calling sys.exit(): a SystemExit raised inside a
     prompt_toolkit key-binding callback corrupts the coroutine state and makes the process unkillable."""

@@ -25,10 +25,12 @@ def is_cdp_endpoint(cdp_url: str) -> bool:
     """True when ``cdp_url`` is an endpoint THIS host can dial as CDP: a ``ws(s)://`` WebSocket, an
     ``http(s)://`` discovery root, or a bare ``host:port`` (which discovery resolves).
 
-    A provider that serves its browser off this host publishes its OWN scheme in the session record
-    (a remote executor's sessions carry ``executor://<session>``). No CDP socket hangs off that, so a
-    supervisor attached to it can only fail: callers skip it instead of spending a discovery probe
-    and a connect attempt on every call.
+    A provider normally publishes a real endpoint (a cloud browser's WebSocket, or — for a backend
+    that serves the browser from another host — the router URL under the session prefix, which is
+    dialable and what the supervisor attaches to). A backend may instead publish its OWN scheme
+    (``unix://``, ``pipe://``, …); no CDP socket hangs off that, so a supervisor attached to it can
+    only fail: callers skip it instead of spending a discovery probe and a connect attempt on every
+    call.
     """
     raw = (cdp_url or "").strip().lower()
     if not raw:
@@ -147,8 +149,9 @@ def get_dialog_policy_config() -> tuple[str, float]:
 def ensure_cdp_supervisor(task_id: str) -> None:
     """Start the CDP supervisor for ``task_id`` when an endpoint is reachable (idempotent; restarts on a
     URL change). URL precedence: the CDP override, then the session's own ``cdp_url``. A failed attach
-    never breaks the session. An endpoint this host cannot dial as CDP (a remote provider's own
-    ``executor://<session>``) attaches nothing: see ``is_cdp_endpoint``."""
+    never breaks the session. An endpoint this host cannot dial as CDP (a backend's own scheme, see
+    ``is_cdp_endpoint``) attaches nothing; a provider session that publishes a real endpoint — a
+    remote executor's router URL included — gets a supervisor like any other CDP browser."""
     cdp_url = get_cdp_override()
     if not cdp_url:
         from browser import session as _bs
