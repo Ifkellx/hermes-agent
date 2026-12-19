@@ -331,6 +331,20 @@ def _find_screenshot(stdout: str, since: float) -> Optional[str]:
     return None
 
 
+def _delivered_screenshot(path: Optional[str]) -> Optional[str]:
+    """``path`` when THIS host really has the file a remote executor reported, else None.
+
+    ``ExecResult.screenshot_path`` is a path the executor already delivered here; a path with no file
+    behind it is not a screenshot. Reporting one would hand the model, and the transcript's image
+    attachment (``agent.terminal_image.tool_image_path``), a file that does not exist — the local
+    path never does that, because ``_find_screenshot`` only answers for a file this host can open.
+    """
+    try:
+        return str(path) if path and os.path.isfile(str(path)) else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def _native_screenshot_result(result: dict[str, Any], path: str) -> Optional[dict[str, Any]]:
     """Build a multimodal tool result attaching path for vision models"""
     try:
@@ -541,12 +555,19 @@ def _resolve_real_profile_cdp(env: dict, force_local: bool, cache_key: str = "")
 def _attach_vault_supervisor(env: dict, task_id: Optional[str]) -> None:
     """Attach the per-task CDP supervisor to the browser this exec drives so ``browser_vault`` fill has
     a secret-capable WebSocket (never argv) into the SAME browser. Only CDP-routed backends expose an
-    endpoint; BU direct-cloud (BU_AUTOSPAWN) does not, and the vault tools report ``supervisor_required``."""
+    endpoint; BU direct-cloud (BU_AUTOSPAWN) does not, and the vault tools report ``supervisor_required``.
+    A remote provider's sessions publish their own scheme (``executor://<session>``), which no CDP
+    socket hangs off: nothing is attached for it, so the vault keeps its own refusal instead of the core
+    spending a discovery probe and a doomed connect attempt on every call."""
     cdp = env.get("BU_CDP_WS") or env.get("BU_CDP_URL")
     if not cdp:
         return
     try:
-        from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
+        from browser.session_cdp import get_dialog_policy_config, is_cdp_endpoint, resolve_cdp_override
+        if not is_cdp_endpoint(cdp):
+            logger.debug("browser_exec: endpoint scheme %r is not CDP; no supervisor attached",
+                         str(cdp).split("://", 1)[0])
+            return
         from browser.supervisor import SUPERVISOR_REGISTRY
         policy, timeout_s = get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(task_id=task_id or "default", cdp_url=resolve_cdp_override(cdp),
@@ -1033,7 +1054,7 @@ def _materialize_result(result: ExecResult, *, started: float, workspace: Option
         stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
     if stderr:
         reply["stderr"] = stderr
-    screenshot = result.screenshot_path or _find_screenshot(result.stdout, started)
+    screenshot = _delivered_screenshot(result.screenshot_path) or _find_screenshot(result.stdout, started)
     if screenshot:
         reply["screenshot_path"] = screenshot
         native = _native_screenshot_result(reply, screenshot)

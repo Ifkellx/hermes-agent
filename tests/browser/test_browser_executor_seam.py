@@ -7,6 +7,7 @@ schema, the guards, the routing, the CDP supervisor, target tracking, redaction,
 errors and the session lifecycle — has to stay the core's, for a local run and a remote one alike.
 """
 
+import base64
 import hashlib
 import json
 import stat
@@ -564,3 +565,110 @@ class TestArtifactRefs:
         assert "artifacts" not in result
         assert set(result) == {"success", "exit_code", "output", "workspace"}
         assert result["output"] == "remote says hi\n"
+
+
+# ── A screenshot the executor delivered is the local path's screenshot, byte for byte ─────────────
+
+_PNG_1X1 = base64.b64decode(  # a real (70 B) 1x1 PNG: the multimodal envelope encodes actual bytes
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+class TestScreenshotParity:
+    def _shot(self, tmp_path):
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(_PNG_1X1)
+        return str(shot)
+
+    def test_a_delivered_screenshot_attaches_natively_like_a_local_run(self, tmp_path, monkeypatch,
+                                                                     provider_backend, register_executor):
+        """``ExecResult.screenshot_path`` (a file the plugin already downloaded here) reaches
+        ``_native_screenshot_result`` and produces the multimodal envelope a local run produces:
+        the reply JSON with its ``screenshot_path``, the image part, and the model-egress summary."""
+        shot = self._shot(tmp_path)
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="remote says hi\n", stderr="", exit_code=0, screenshot_path=shot))
+        monkeypatch.setattr("tools.vision_tools._should_use_native_vision_fast_path", lambda: True)
+
+        result = bu_cli.browser_exec("print(capture_screenshot())", task_id="t-shot-native")
+
+        assert isinstance(result, dict) and result["_multimodal"] is True
+        assert [part["type"] for part in result["content"]] == ["text", "image_url"]
+        assert result["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert result["meta"] == {"screenshot_path": shot, "native_vision": True}
+        assert shot in result["text_summary"]
+        reply = json.loads(result["text_summary"])
+        assert (reply["screenshot_path"], reply["output"], reply["success"]) == (shot, "remote says hi\n", True)
+
+    def test_a_delivered_path_with_no_file_here_falls_back_to_text(self, tmp_path, monkeypatch,
+                                                                   provider_backend, register_executor):
+        """The executor named a path this host does not have: not a screenshot. The run still
+        succeeds, nothing raises, and the reply is the plain text one — no ``screenshot_path`` a
+        later image attachment (``agent.terminal_image.tool_image_path``) would chase."""
+        missing = str(tmp_path / "gone.png")
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="remote says hi\n", stderr="", exit_code=0, screenshot_path=missing))
+        monkeypatch.setattr("tools.vision_tools._should_use_native_vision_fast_path", lambda: True)
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-shot-missing"))
+
+        assert result["success"] is True and result["output"] == "remote says hi\n"
+        assert "screenshot_path" not in result and "meta" not in result
+        assert set(result) == {"success", "exit_code", "output", "workspace"}
+
+
+# ── Target tracking: the executor's own report, never the local harness's ─────────────────────────
+
+class TestTargetTrackingParity:
+    def test_the_executors_targets_are_tracked_without_asking_a_local_daemon(
+            self, monkeypatch, provider_backend, register_executor, _fake_supervisor):
+        """created_targets/current_target of a remote run are recorded exactly as a local run's are
+        (``record_session_created_targets`` + ``set_driven_target``) — and the local harness's IPC
+        probe is never consulted, because this run started no local daemon. Neither id is echoed in
+        the tool result, which is what the local path does too."""
+        attached, driven = _fake_supervisor
+        local_probes, recorded = [], []
+        monkeypatch.setattr(bu_cli, "harness_current_target",
+                            lambda env: local_probes.append(env.get("BU_NAME")) or "LOCAL-TAB")
+        monkeypatch.setattr(bu_cli, "record_session_created_targets",
+                            lambda key, targets, **kw: recorded.append((key, tuple(targets), kw)))
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="opened two tabs\n", stderr="", exit_code=0,
+            created_targets=("T-A", "T-B"), current_target="T-B"))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-tabs"))
+
+        assert local_probes == [] and driven == ["T-B"]
+        assert set(attached) == {("t-tabs", "wss://provider.example/cdp/t-tabs")}  # the CDP browser it drove
+        assert recorded == [("t-tabs", ("T-A", "T-B"), {"cdp_url": "wss://provider.example/cdp/t-tabs"})]
+        assert "T-A" not in json.dumps(result) and "T-B" not in json.dumps(result)
+        assert set(result) == {"success", "exit_code", "output", "workspace"}
+
+
+# ── A remote provider's own endpoint scheme is not a CDP endpoint ─────────────────────────────────
+
+class TestProviderOwnEndpointScheme:
+    def test_no_supervisor_is_attached_to_an_executor_scheme_endpoint(
+            self, monkeypatch, provider_backend, register_executor, _fake_supervisor):
+        """A provider serving its browser off this host records its own scheme (``executor://<session>``).
+        No CDP socket hangs off it, so the core spends no discovery probe and no connect attempt on it:
+        the vault tools then report their own ``supervisor_required``."""
+        attached, driven = _fake_supervisor
+        probes = []
+        monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: probes.append(url) or url)
+        fake = register_executor("instabox", result=executors.ExecResult(stdout="remote ran\n", stderr="",
+                                                                        exit_code=0))
+        bs._active_sessions[bu_cli._backend_cache_key("t-exec")] = bs._session_record(
+            "bb", "executor://instabox-1", {}, provider="instabox")
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-exec"))
+
+        assert len(fake.requests) == 1 and result["output"] == "remote ran\n"
+        assert attached == [] and driven == [] and probes == []
+        assert bs_cdp.is_cdp_endpoint("executor://instabox-1") is False
+        for real in ("ws://127.0.0.1:9222/devtools/browser/x", "wss://gw.example/cdp/1", "http://127.0.0.1:9222",
+                     "127.0.0.1:9222"):
+            assert bs_cdp.is_cdp_endpoint(real) is True, real
+        for other in ("", "   ", "unix:///tmp/cdp.sock", "pipe://hermes"):
+            assert bs_cdp.is_cdp_endpoint(other) is False, other
+
