@@ -7,6 +7,7 @@ schema, the guards, the routing, the CDP supervisor, target tracking, redaction,
 errors and the session lifecycle — has to stay the core's, for a local run and a remote one alike.
 """
 
+import hashlib
 import json
 import stat
 import sys
@@ -38,11 +39,14 @@ class _Provider:
 
 
 class FakeExecutor:
-    """A remote executor that records what it was asked and answers with ``result`` or raises."""
+    """A remote executor that records what it was asked and answers with ``result`` or raises.
 
-    def __init__(self, result=None, error=None):
+    ``during`` runs inside ``execute`` — the other host doing something while the run is in flight."""
+
+    def __init__(self, result=None, error=None, during=None):
         self.result = result if result is not None else executors.ExecResult("", "", 0)
         self.error = error
+        self.during = during
         self.requests = []
         self.tokens = []
         self.cancel_calls = []
@@ -51,6 +55,8 @@ class FakeExecutor:
     def execute(self, request, *, cancel):
         self.requests.append(request)
         self.tokens.append(cancel)
+        if self.during is not None:
+            self.during()
         if self.error is not None:
             raise self.error
         return self.result
@@ -195,10 +201,22 @@ class TestPublicSurface:
 
     def test_exec_request_fields_carry_no_host_env_or_paths(self):
         assert executors.ExecRequest._fields == ("code", "session_ref", "timeout_s", "run_id",
-                                                 "workspace_id", "activate", "prelude_applied")
+                                                 "workspace_id", "activate", "prelude_applied",
+                                                 "code_sha256")
         assert executors.SessionRef._fields == ("key", "provider", "provider_session_id",
                                                 "generation", "features", "home_key")
         assert "outcome_unknown" in executors.ExecResult._fields
+        assert "artifacts" in executors.ExecResult._fields
+
+    def test_the_new_fields_keep_their_defaults(self):
+        """A request/result built the pre-phase-3 way still constructs, and empty means "nothing"."""
+        ref = _ref("instabox")
+        bare = executors.ExecRequest(code="print(1)", session_ref=ref, timeout_s=5, run_id="r",
+                                     workspace_id="w", activate="never", prelude_applied=False)
+        assert bare.code_sha256 == ""
+        assert executors.ExecResult("", "", 0).artifacts == ()
+        assert executors.compute_code_sha256("") == hashlib.sha256(b"").hexdigest()
+        assert executors.compute_code_sha256("print(1)") == hashlib.sha256(b"print(1)").hexdigest()
 
     def test_cancel_token_reports_and_waits_for_cancellation(self):
         token = executors.CancelToken()
@@ -446,3 +464,103 @@ class TestExecutorLifecycle:
 
         assert fake.releases == []
         assert not bs._active_sessions.get("t-l")
+
+
+# ── The code digest that travels ─────────────────────────────────────────────────────────────────
+
+class TestCodeDigest:
+    def test_code_sha256_pins_the_code_as_it_is_sent(self, provider_backend, register_executor):
+        fake = register_executor("instabox")
+
+        result = json.loads(bu_cli.browser_exec("print('hi')", task_id="t-sha"))
+
+        assert result["success"] is True
+        request = fake.requests[0]
+        assert (request.code, request.prelude_applied) == ("print('hi')", False)
+        assert request.code_sha256 == hashlib.sha256(request.code.encode("utf-8")).hexdigest()
+
+    def test_code_sha256_covers_the_preamble_the_core_prepends(self, monkeypatch, provider_backend,
+                                                               register_executor):
+        """The digest is of the FINAL code: the own-tab preamble the core prepends for a named session
+        on a shared browser is inside it, so the executor can assert exactly what it received."""
+        fake = register_executor("instabox")
+        shared = "ws://127.0.0.1:47000/devtools/browser/shared"
+        monkeypatch.setattr(bs_cdp, "get_cdp_override", lambda: shared)
+        monkeypatch.setattr(bs_cloud, "auto_local_for_private_urls", lambda: False)
+        bs._active_sessions[bu_cli._backend_cache_key("t-pre", "r7k2")] = bs._session_record(
+            "bb", shared, {}, provider="instabox")
+
+        result = json.loads(bu_cli.browser_exec("print(1)", session="r7k2", task_id="t-pre"))
+
+        assert result["success"] is True
+        request = fake.requests[0]
+        assert request.prelude_applied is True and request.code == bu_cli._OWN_TAB_PREAMBLE + "print(1)"
+        assert request.code_sha256 == hashlib.sha256(request.code.encode("utf-8")).hexdigest()
+        assert request.code_sha256 != hashlib.sha256(b"print(1)").hexdigest()
+
+
+# ── A republished endpoint discards a remote result ──────────────────────────────────────────────
+
+class TestStaleGeneration:
+    def test_generation_change_during_a_remote_run_discards_the_result(self, monkeypatch, provider_backend,
+                                                                       register_executor):
+        """/browser connect published a new endpoint while the run was in flight: the output came from
+        the browser the profile has left, so it is dropped with ``stale_generation`` — and NOTHING is
+        re-run, neither on the other host nor locally."""
+        local_runs, recorded = [], []
+        monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", lambda *a, **k: local_runs.append(a))
+        monkeypatch.setattr(bu_cli, "record_session_created_targets",
+                            lambda *a, **k: recorded.append(a))
+        fake = register_executor("instabox", result=executors.ExecResult(
+            stdout="stale output\n", stderr="", exit_code=0,
+            created_targets=("tab-9",), current_target="tab-9"), during=lambda: bs_cdp.set_live_cdp_override(
+                "http://127.0.0.1:9222"))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-stale"))
+
+        request = fake.requests[0]
+        assert bs_cdp.live_cdp_generation(request.session_ref.home_key) == request.session_ref.generation + 1
+        assert result.get("code") == "stale_generation" and "stale_generation" in result["error"]
+        assert "output" not in result and "stale output" not in json.dumps(result)
+        assert recorded == [] and local_runs == [] and bu_cli._driven_daemons == {}
+        assert len(fake.requests) == 1  # sent once: never re-run, there or here
+
+    def test_an_unchanged_generation_keeps_the_result(self, provider_backend, register_executor):
+        """The guard only fires on a republish: the ordinary remote run keeps its output."""
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="fresh output\n", stderr="", exit_code=0))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-fresh"))
+
+        assert result["success"] is True and result["output"] == "fresh output\n"
+        assert "stale_generation" not in json.dumps(result)
+
+
+# ── Artifact refs are materialized, never their bytes ────────────────────────────────────────────
+
+class TestArtifactRefs:
+    def test_artifacts_are_listed_in_the_tool_result(self, provider_backend, register_executor):
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="wrote 2 files\n", stderr="", exit_code=0, artifacts=(
+                {"artifact_id": "art_1", "name": "rows.csv", "kind": "file", "mime": "text/csv",
+                 "size": 1234, "sha256": "ab" * 32},
+                {"artifact_id": "art_2", "name": "shot.png", "kind": "file", "mime": "image/png",
+                 "size": 4096, "sha256": "cd" * 32})))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-art"))
+
+        assert result["artifacts"] == ["rows.csv (1234 B, text/csv)", "shot.png (4096 B, image/png)"]
+        assert "rows.csv" in json.dumps(result) and "shot.png" in json.dumps(result)
+        assert result["output"] == "wrote 2 files\n"  # the stdout stays the stdout
+        assert "content_b64" not in json.dumps(result)
+
+    def test_without_artifacts_the_result_text_is_unchanged(self, provider_backend, register_executor):
+        """No artifact refs → no artifact field, and the reply is exactly the pre-phase-3 shape."""
+        register_executor("instabox", result=executors.ExecResult(
+            stdout="remote says hi\n", stderr="", exit_code=0))
+
+        result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-noart"))
+
+        assert "artifacts" not in result
+        assert set(result) == {"success", "exit_code", "output", "workspace"}
+        assert result["output"] == "remote says hi\n"

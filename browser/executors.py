@@ -15,11 +15,21 @@ cannot be expressed through it — the local executor only marks "the core path"
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import Any, Callable, NamedTuple, Optional, Protocol, runtime_checkable
 
 # The provider name of every session this host runs itself. Never a remote executor's name.
 LOCAL_PROVIDER = "local"
+
+
+def compute_code_sha256(code: str) -> str:
+    """The sha256 hex digest of ``code`` EXACTLY as it is sent (any preamble the core prepended is
+    part of the string, so it is covered by the digest).
+
+    A transport can assert the code it received against it: same digest, same code, byte for byte.
+    """
+    return hashlib.sha256((code or "").encode("utf-8")).hexdigest()
 
 
 class SessionRef(NamedTuple):
@@ -46,6 +56,7 @@ class ExecRequest(NamedTuple):
     workspace_id: str         # logical workspace name, never a host path
     activate: str             # the browser_use_shot.ACTIVATE_* mode the route chose
     prelude_applied: bool     # _OWN_TAB_PREAMBLE was prepended (named session on a shared browser)
+    code_sha256: str = ""     # sha256 hex of ``code`` as sent (``compute_code_sha256``); the core fills it
 
 
 class ExecResult(NamedTuple):
@@ -59,6 +70,7 @@ class ExecResult(NamedTuple):
     workspace: Optional[str] = None        # logical workspace identifier reported to the model
     screenshot_path: Optional[str] = None  # a path already delivered to this host, or None
     outcome_unknown: bool = False          # transport lost after send: NEVER re-run locally
+    artifacts: tuple[dict, ...] = ()       # artifact REFS the executor materialized (never their bytes)
 
 
 class CancelToken:

@@ -40,7 +40,8 @@ from tools.browser_harness_dirs import (
 from browser.lightpanda import merge_sane_path
 from browser import session_lifecycle
 from browser.executors import (
-    CancelToken, ExecRequest, ExecResult, SessionRef, get_executor, is_local_executor)
+    CancelToken, ExecRequest, ExecResult, SessionRef, compute_code_sha256, get_executor,
+    is_local_executor)
 from browser.session import REAL_PROFILE_SUFFIX, register_real_profile_session, session_ref
 from browser.session_lifecycle import record_session_created_targets
 from tools.browser_use_shot import ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_command
@@ -896,10 +897,30 @@ def _remote_call(session_cache_key: str, *, code: str, timeout_s: int, task_id: 
 def _exec_request(code: str, session_ref: SessionRef, *, timeout_s: int, task_id: Optional[str],
                   activate: str, prelude_applied: bool) -> ExecRequest:
     """What a remote executor gets: the code, the session identity and the limits — no host env, no
-    PYTHONPATH, no profile paths (those stay with the local harness child)."""
+    PYTHONPATH, no profile paths (those stay with the local harness child). ``code_sha256`` digests the
+    FINAL ``code`` (any preamble already prepended), so it pins exactly the bytes that travel."""
     return ExecRequest(code=code, session_ref=session_ref, timeout_s=timeout_s,
                        run_id=uuid.uuid4().hex, workspace_id=_workspace_id(task_id),
-                       activate=activate, prelude_applied=prelude_applied)
+                       activate=activate, prelude_applied=prelude_applied,
+                       code_sha256=compute_code_sha256(code))
+
+
+def _live_generation_of(home_key: Optional[str]) -> int:
+    """``live_cdp_generation`` of ``home_key``'s profile (this one when None), resolved at call time so
+    a stubbed module is honoured; 0 when the lookup fails."""
+    return _quiet(lambda: importlib.import_module("browser.session_cdp").live_cdp_generation(home_key),
+                  0, "live CDP generation lookup failed")
+
+
+def _stale_generation_error() -> str:
+    """The result of a remote run the profile's new CDP endpoint overtook: it ran against the endpoint
+    the profile has left, so its output is discarded and NOTHING is re-run — not there, not here."""
+    return tool_error(
+        "The browser endpoint for this session was republished while the remote run was in flight, so "
+        "the result is stale and was discarded (stale_generation). The code was NOT re-run: call "
+        "browser_exec again so it routes to the profile's current browser.",
+        code="stale_generation",
+    )
 
 
 def _outcome_unknown_error(detail: str) -> str:
@@ -927,6 +948,12 @@ def _dispatch_remote(executor: Any, request: ExecRequest, cancel: CancelToken,
     if result.outcome_unknown:
         return {"error_result": _abandon_remote_run(executor, request, cancel,
                                                     "the executor reported the outcome as unknown")}
+    if _live_generation_of(request.session_ref.home_key) != request.session_ref.generation:
+        # /browser connect published a new endpoint while the run was in flight: this output came
+        # from the endpoint the profile has left, so it is discarded — never re-run, here or there.
+        logger.warning("browser_exec: remote result for %s discarded (stale_generation)",
+                       request.session_ref.key)
+        return {"error_result": _stale_generation_error()}
     _record_call_targets(session_cache_key, result.created_targets, env)
     if result.current_target:
         _record_driven_tab(env, task_id, result.current_target)
@@ -964,12 +991,29 @@ def _dispatch_local(cmd: list[str], code: str, env: dict, timeout: int, *,
     return ExecResult(stdout=proc.stdout, stderr=proc.stderr or "", exit_code=proc.returncode)
 
 
+def _artifact_lines(artifacts) -> list[str]:
+    """Each artifact the executor materialized as ONE compact ``name (size, mime)`` line: the model
+    gets the references it needs to name a file, never the bytes (no base64 in the tool text)."""
+    lines: list[str] = []
+    for artifact in artifacts or ():
+        if isinstance(artifact, dict):
+            name = str(artifact.get("name") or artifact.get("artifact_id") or "artifact")
+            size, mime = artifact.get("size"), str(artifact.get("mime") or "")
+        else:
+            name, size, mime = str(artifact), None, ""
+        parts = [f"{size} B" if isinstance(size, int) else "", mime]
+        detail = ", ".join(part for part in parts if part)
+        lines.append(f"{name} ({detail})" if detail else name)
+    return lines
+
+
 def _materialize_result(result: ExecResult, *, started: float, workspace: Optional[str],
                         session: str, route_key: str) -> Any:
     """The tool result for one run's output — the same for the local harness and a remote executor:
     browser_vault fill registers injected values with this forced model-egress boundary (so stdout is
     redacted, and raw stdout is kept only for screenshot-path detection), stderr is capped, and a
-    screenshot written during the call attaches natively for vision models."""
+    screenshot written during the call attaches natively for vision models. Artifact refs an executor
+    materialized are listed as one compact line each; with none the reply is byte-identical."""
     reply: dict[str, Any] = {
         "success": result.exit_code == 0,
         "exit_code": result.exit_code,
@@ -980,6 +1024,9 @@ def _materialize_result(result: ExecResult, *, started: float, workspace: Option
         reply["workspace"] = reported_workspace
     if session:
         reply["session"] = session
+    artifacts = _artifact_lines(getattr(result, "artifacts", ()))
+    if artifacts:
+        reply["artifacts"] = artifacts
     reply.update(_take_real_profile_note(route_key))
     stderr = redact_sensitive_text((result.stderr or "").strip(), force=True)
     if len(stderr) > _STDERR_CAP_CHARS:
