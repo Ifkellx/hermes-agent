@@ -139,6 +139,10 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         # Dialog auto-dismiss watchdog handles (per dialog id) + id generator.
         self._dialog_watchdogs: dict[str, asyncio.TimerHandle] = {}
         self._dialog_seq = 0
+        # Per-instance extra CDP event handlers (``add_event_handler``): a plugin that needs an
+        # event the supervisor does not track (``Page.screencastFrame``) subscribes here instead
+        # of editing the class-wide ``_EVENT_HANDLERS``. Keyed by CDP method; consulted first.
+        self._extra_event_handlers: dict[str, Callable[..., Any]] = {}
 
     # ── Public sync API ──────────────────────────────────────────────────────
 
@@ -358,6 +362,30 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
         """Record the CDP target the task's browser_exec session drives (None: unknown)."""
         with self._state_lock:
             self._driven_target_id = target_id
+
+    def add_event_handler(self, method: str, handler: Optional[Callable[..., Any]]) -> Callable[[], None]:
+        """Subscribe ``handler(supervisor, params, session_id)`` to ONE CDP event on THIS supervisor.
+
+        For an event the supervisor itself does not track (a plugin's ``Page.screencastFrame``).
+        It runs ON the supervisor loop, inside the read loop, so it must return promptly: a sync
+        handler that returns ``None`` is the safe form. A handler must NOT await a CDP reply:
+        ``_cdp`` waits for a future that only this same read loop can resolve, so awaiting one
+        from inside a handler blocks until its timeout (schedule the send instead).
+
+        ``handler=None`` removes the subscription. Returns an idempotent remover, so a plugin can
+        undo exactly its own handler and never another owner's. Add/remove from any thread; the
+        read loop's lookup is a plain dict get.
+        """
+        if handler is None:
+            self._extra_event_handlers.pop(method, None)
+        else:
+            self._extra_event_handlers[method] = handler
+
+        def _remove() -> None:
+            if self._extra_event_handlers.get(method) is handler:
+                self._extra_event_handlers.pop(method, None)
+
+        return _remove
 
     def focus_page(self, origin: str | tuple[str, ...], *, accept: Optional[str] = None,
                    timeout: float = 10.0) -> dict[str, Any]:
@@ -592,7 +620,8 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                         fut.set_exception(RuntimeError(f"CDP error on id={msg['id']}: {msg['error']}"))
                     else:
                         fut.set_result(msg)
-                elif handler := self._EVENT_HANDLERS.get(msg.get("method")):
+                elif handler := (self._extra_event_handlers.get(msg.get("method"))
+                                 or self._EVENT_HANDLERS.get(msg.get("method"))):
                     result = handler(self, msg.get("params", {}), msg.get("sessionId"))
                     if result is not None:
                         await result
