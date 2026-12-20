@@ -856,6 +856,66 @@ def test_endpoint_falls_back_to_the_tasks_session_endpoint(monkeypatch):
     assert seen == [("ws://127.0.0.1:9224/t-x/devtools/browser/y", "Target.getTargets")]
 
 
+def test_a_named_sessions_endpoint_comes_from_its_cdp_supervisor(monkeypatch):
+    """A named browser_exec session publishes its record under ``bu-named-<name>`` while the
+    supervisor — and this call's task id — is keyed per task, so ``session_for_task`` sees nothing.
+    The supervisor attached to that task is the browser the run drives: its endpoint is the one
+    browser_cdp must dial (before this, a named session answered "No CDP endpoint is available")."""
+    from types import SimpleNamespace
+
+    from browser import session as bs, session_cdp as bs_cdp, supervisor as browser_supervisor
+
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override", lambda: "")
+    monkeypatch.setattr(bs_cdp, "resolve_cdp_override", lambda url: url)
+    monkeypatch.setattr(bs, "session_for_task", lambda task_id: {})   # named: no record by task id
+    supervisor = SimpleNamespace(cdp_url="ws://127.0.0.1:9224/r7k2/devtools/browser/y")
+    monkeypatch.setattr(browser_supervisor.SUPERVISOR_REGISTRY, "get",
+                        lambda task_id: supervisor if task_id == "t-named" else None)
+    seen = []
+
+    async def fake_call(endpoint, method, params, target_id, timeout):
+        seen.append((endpoint, method))
+        return {"targetInfos": []}
+
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", fake_call)
+    monkeypatch.setattr(browser_url_policy, "eval_ssrf_guard_active", lambda: False)
+
+    result = json.loads(browser_cdp_tool.browser_cdp(method="Target.getTargets", task_id="t-named"))
+
+    assert result["success"] is True
+    assert seen == [("ws://127.0.0.1:9224/r7k2/devtools/browser/y", "Target.getTargets")]
+
+
+def test_the_session_record_still_wins_when_it_has_the_endpoint(monkeypatch):
+    """The unnamed case is untouched: the record's own endpoint is used, the supervisor never read."""
+    from types import SimpleNamespace
+
+    from browser import session as bs, session_cdp as bs_cdp, supervisor as browser_supervisor
+
+    monkeypatch.setattr(browser_session_cdp, "get_cdp_override", lambda: "")
+    monkeypatch.setattr(bs_cdp, "resolve_cdp_override",
+                        lambda url: "ws://127.0.0.1:9224/t-x/devtools/browser/y")
+    monkeypatch.setattr(bs, "session_for_task",
+                        lambda task_id: {"cdp_url": "http://127.0.0.1:9224/t-x"} if task_id == "t-x" else {})
+    read = []
+    monkeypatch.setattr(browser_supervisor.SUPERVISOR_REGISTRY, "get",
+                        lambda task_id: read.append(task_id) or SimpleNamespace(cdp_url="ws://wrong/"))
+    seen = []
+
+    async def fake_call(endpoint, method, params, target_id, timeout):
+        seen.append(endpoint)
+        return {"targetInfos": []}
+
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", fake_call)
+    monkeypatch.setattr(browser_url_policy, "eval_ssrf_guard_active", lambda: False)
+
+    result = json.loads(browser_cdp_tool.browser_cdp(method="Target.getTargets", task_id="t-x"))
+
+    assert result["success"] is True
+    assert seen == ["ws://127.0.0.1:9224/t-x/devtools/browser/y"]
+    assert read == []                      # the supervisor was not consulted at all
+
+
 def test_a_session_endpoint_that_is_not_cdp_is_refused(monkeypatch):
     """A provider's own non-CDP scheme is no endpoint: the helpful error, no call attempted."""
     from browser import session as bs

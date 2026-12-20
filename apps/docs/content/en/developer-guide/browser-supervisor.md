@@ -225,6 +225,19 @@ session — a remote executor's router URL included — needs no `browser.cdp_ur
 A provider whose endpoint is not CDP at all (`is_cdp_endpoint` is False) still
 answers "No CDP endpoint is available".
 
+The task's session endpoint is read from two places, in order: the session record
+the route published (`browser.session.session_for_task` — the exact cache key,
+else the record whose owner is that task), then the **CDP supervisor attached for
+that task** (`SUPERVISOR_REGISTRY.get(task_id).cdp_url`). The second one is what
+resolves a **named** session: `browser_exec(session="r7k2")` records its session
+under the cache key `bu-named-r7k2`, while the supervisor — and every tool call
+that follows it, `browser_cdp` included — is keyed by the task id, so the record
+lookup alone finds nothing and a named session used to answer "No CDP endpoint
+is available". With the supervisor fallback it dials the browser its own run
+drives, which is the same endpoint `browser_vault` and `browser_dialog` use.
+When the record has an endpoint the supervisor is not consulted at all, so the
+unnamed path is byte-for-byte what it was.
+
 ## Cross-origin iframe interaction
 
 `browser_cdp(frame_id=...)` routes CDP calls (notably `Runtime.evaluate`)

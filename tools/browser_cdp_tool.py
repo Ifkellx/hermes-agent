@@ -132,17 +132,45 @@ def _resolve_cdp_endpoint() -> str:
     return (get_cdp_override() or "").strip()
 
 
+def _supervisor_cdp_endpoint(task_id: str) -> str:
+    """The endpoint the CDP supervisor of ``task_id`` is attached to, or ``""``.
+
+    A **named** ``browser_exec`` session (``session="r7k2"``) keeps its provider record under the
+    cache key ``bu-named-r7k2`` while the supervisor — and every tool call that follows it,
+    ``browser_cdp`` included — is keyed by the TASK id. ``session_for_task(task_id)`` therefore
+    returns nothing for it, and the session's real endpoint is only reachable through the
+    supervisor, which is attached to exactly that browser (``_attach_vault_supervisor`` /
+    ``ensure_cdp_supervisor``). Reading it here is the same resolution the supervisor did, so a
+    named session talks to the browser its run drives instead of reporting "No CDP endpoint".
+    """
+    try:
+        from browser.supervisor import SUPERVISOR_REGISTRY
+        supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
+    except Exception as exc:  # health: allow BLE001 -- an unreadable supervisor is no endpoint
+        logger.debug("browser_cdp: supervisor endpoint lookup for task=%s failed: %s", task_id, exc)
+        return ""
+    return str(getattr(supervisor, "cdp_url", "") or "").strip()
+
+
 def _session_cdp_endpoint(task_id: str) -> str:
     """The task's session endpoint, resolved for a connect: a provider's per-session ``cdp_url``
-    (a remote executor's router URL included). "" when the task has no session or it publishes an
-    endpoint this host cannot dial as CDP (``is_cdp_endpoint``)."""
+    (a remote executor's router URL included). ``""`` when the task has no session, or it publishes
+    an endpoint this host cannot dial as CDP (``is_cdp_endpoint``).
+
+    Two places carry that endpoint, and both are read: the session record the route published
+    (``session_for_task`` — exact key, else the record whose owner is this task), and the CDP
+    supervisor attached for the task (``_supervisor_cdp_endpoint``), which is the only one that
+    resolves a NAMED session (its record is keyed ``bu-named-<name>``, never by task id).
+    """
     from browser.session import session_for_task
     from browser.session_cdp import is_cdp_endpoint, resolve_cdp_override
+    cdp_url = ""
     try:
         cdp_url = str((session_for_task(task_id) or {}).get("cdp_url") or "").strip()
     except Exception as exc:  # health: allow BLE001 -- an unreadable session record is no endpoint
         logger.debug("browser_cdp: session endpoint lookup for task=%s failed: %s", task_id, exc)
-        return ""
+    if not cdp_url:
+        cdp_url = _supervisor_cdp_endpoint(task_id)
     if not cdp_url or not is_cdp_endpoint(cdp_url):
         return ""
     return (resolve_cdp_override(cdp_url) or "").strip()
